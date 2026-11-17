@@ -1,6 +1,6 @@
 # cubecl-cuda-oxide
 
-A [CubeCL](https://github.com/tracel-ai/cubecl) backend that compiles kernels to PTX through the [cuda-oxide](https://github.com/NVIDIA/cuda-rust/tree/main/cuda-oxide) LLVM-NVPTX pipeline instead of nvrtc. Pure-Rust GPU JIT, needing no C++ compiler, nvrtc, or CUDA SDK headers at build time.
+A [CubeCL](https://github.com/tracel-ai/cubecl) backend that compiles kernels to PTX through the [cuda-oxide](https://github.com/NVIDIA/cuda-rust/tree/main/cuda-oxide) LLVM-NVPTX pipeline and bypasses nvrtc. Pure-Rust GPU JIT with no C++ compiler, nvrtc, or CUDA SDK headers needed at build time.
 
 ## Status
 
@@ -18,7 +18,7 @@ Measured on RTX 5060 Laptop, sm_120, ptxas 13.1:
 | JIT latency, cold (LLVM pipeline + PTX load) | cuda-oxide ~192 ms vs nvrtc ~34 ms |
 | JIT latency, warm (cached kernel) | cuda-oxide ~0.43 ms vs nvrtc ~0.46 ms |
 
-## How it works
+## Mechanism
 
 CubeCL's `Compiler` trait hands a `KernelDefinition` (CubeCL IR) and expects a PTX representation. `CudaOxideCompiler` walks the IR into a `dialect-mir` function inside a `cuda_oxide_codegen::experimental::CodegenModule`, marks it as the kernel entry, and compiles it through `Compiler::compile_owned` for the PTX bytes. The PTX is loaded and launched through `cudarc`, reusing the `cubecl-cuda` server with the nvrtc step removed. `CudaOxide = CubeBackend<CudaOxideRuntime>` is the Burn backend.
 
@@ -48,9 +48,9 @@ All three cuda-oxide crates must come from the same checkout. Mixing them gives 
 
 Toolchain is `stable`, pinned in `rust-toolchain.toml`; `rustup` selects it automatically.
 
-Nothing here links `mir-importer`, so no crate root declares `#![feature(rustc_private)]` or `extern crate rustc_driver;`, and no toolchain needs to match a specific nightly's `rustc_driver`. `cuda_oxide_codegen::experimental::Compiler::discover` finds `llc`/`opt` on `PATH` (falling back to a versioned name such as `llc-22`), so a system LLVM 21+ install covers it and the `llvm-tools` rustup component is not required.
+Nothing here links `mir-importer`. No crate root declares `#![feature(rustc_private)]` or `extern crate rustc_driver;`, and no toolchain needs to match a specific nightly's `rustc_driver`. `cuda_oxide_codegen::experimental::Compiler::discover` finds `llc`/`opt` on `PATH` (falling back to a versioned name such as `llc-22`). A system LLVM 21+ install covers it and the `llvm-tools` rustup component is unnecessary.
 
-The standalone `Compiler` never hosts `rustc_driver`, so no build-time env knobs are needed. Set the PTX target before running:
+The standalone `Compiler` never hosts `rustc_driver` and needs no build-time env knobs. Set the PTX target before running:
 
 ```sh
 export CUDA_OXIDE_TARGET=sm_120   # default is sm_120

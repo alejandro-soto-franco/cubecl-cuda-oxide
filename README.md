@@ -75,9 +75,8 @@ sed -i -e 's/^\.version 8\.8$/.version 8.0/' -e '${/^$/d;}' src/ops/tensor_core_
 The kernel uses PTX 8.0 instructions. The second command keeps its minimum
 PTX version consistent with the affine kernel.
 
-The [source repository](https://github.com/alejandro-soto-franco/cubecl-cuda-oxide)
-keeps its original URL. Use the `forge-ptx` package name when depending on the
-Git release.
+Use the `forge-ptx` package name when depending on a
+[Git release](https://github.com/alejandro-soto-franco/forge-ptx/releases).
 
 ## Data and licences
 

@@ -8,11 +8,13 @@ use core::fmt;
 
 use cubecl_common::backtrace::BackTrace;
 use cubecl_core::ir::{ElemType, StorageType, UIntKind};
-use cuda_oxide_codegen::experimental::{CodegenModule, CompileOptions, Compiler as OxideCompiler, Target};
 use cubecl_runtime::{
     compiler::{CompilationError, Compiler},
     kernel::KernelDefinition,
     server::ExecutionMode,
+};
+use cuda_oxide_codegen::experimental::{
+    CodegenModule, CompileOptions, Compiler as OxideCompiler, Target,
 };
 use pliron::basic_block::BasicBlock;
 use pliron::context::{Context, Ptr};
@@ -47,12 +49,16 @@ impl fmt::Display for PtxRepresentation {
 #[derive(Debug, Clone, Default)]
 pub struct CudaOxideCompiler {
     device_arch: Option<u32>,
+    toolchain: Option<OxideCompiler>,
 }
 
 impl CudaOxideCompiler {
     /// Select the target reported by the device that will load the generated PTX.
     pub(crate) fn for_device(device_arch: u32) -> Self {
-        Self { device_arch: Some(device_arch) }
+        Self {
+            device_arch: Some(device_arch),
+            toolchain: None,
+        }
     }
 }
 
@@ -83,15 +89,14 @@ impl Compiler for CudaOxideCompiler {
 
         let entry_name = walk::entry_name(&kernel);
 
-        let mut module = CodegenModule::new("kernel_module").map_err(|error| {
-            CompilationError::Generic {
+        let mut module =
+            CodegenModule::new("kernel_module").map_err(|error| CompilationError::Generic {
                 reason: format!(
                     "cuda-oxide module creation failed ({:?}): {error}",
                     error.stage()
                 ),
                 backtrace: BackTrace::capture(),
-            }
-        })?;
+            })?;
 
         module
             .edit(|ctx, module_op| {
@@ -122,21 +127,25 @@ impl Compiler for CudaOxideCompiler {
                 None => DEFAULT_TARGET.to_string(),
             });
         let target = Target::parse(&target_text).map_err(|error| CompilationError::Generic {
-            reason: format!(
-                "invalid CUDA_OXIDE_TARGET ({:?}): {error}",
-                error.stage()
-            ),
+            reason: format!("invalid CUDA_OXIDE_TARGET ({:?}): {error}", error.stage()),
             backtrace: BackTrace::capture(),
         })?;
         let options = CompileOptions::new(target);
 
-        let compiler = OxideCompiler::discover().map_err(|error| CompilationError::Generic {
-            reason: format!(
-                "cuda-oxide toolchain discovery failed ({:?}): {error}",
-                error.stage()
-            ),
-            backtrace: BackTrace::capture(),
-        })?;
+        // Toolchain discovery spawns capability probes. Keep a successful
+        // result for the lifetime of this device compiler.
+        let compiler = match &mut self.toolchain {
+            Some(compiler) => compiler,
+            empty => empty.insert(OxideCompiler::discover().map_err(|error| {
+                CompilationError::Generic {
+                    reason: format!(
+                        "cuda-oxide toolchain discovery failed ({:?}): {error}",
+                        error.stage()
+                    ),
+                    backtrace: BackTrace::capture(),
+                }
+            })?),
+        };
 
         let ptx = compiler
             .compile_owned(module, &options)

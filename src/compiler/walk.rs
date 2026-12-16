@@ -12,19 +12,19 @@ use std::num::NonZero;
 
 use cubecl_core::ir::{
     Arithmetic, Branch, Builtin, Comparison, ConstantValue, ElemType, FloatKind, Memory, Metadata,
-    Operation, Operator, RangeLoop, Scope, UIntKind, Variable, VariableKind,
+    Operation, Operator, RangeLoop, Scope, Synchronization, UIntKind, Variable, VariableKind,
 };
 use cubecl_runtime::kernel::KernelDefinition;
 use dialect_mir::ops::{
     MirAddOp, MirAllocaOp, MirBitAndOp, MirCondBranchOp, MirConstantOp, MirDivOp,
     MirFloatConstantOp, MirFuncOp, MirGotoOp, MirLoadOp, MirLtOp, MirMulOp, MirNotOp,
-    MirPtrOffsetOp, MirRemOp, MirReturnOp, MirStoreOp, MirSubOp,
+    MirPtrOffsetOp, MirRemOp, MirReturnOp, MirSharedAllocOp, MirStoreOp, MirSubOp,
 };
 use dialect_mir::types::MirPtrType;
 use dialect_nvvm::ops::{
-    ReadPtxSregCtaidXOp, ReadPtxSregCtaidYOp, ReadPtxSregCtaidZOp, ReadPtxSregNctaidXOp,
-    ReadPtxSregNctaidYOp, ReadPtxSregNtidXOp, ReadPtxSregNtidYOp, ReadPtxSregNtidZOp,
-    ReadPtxSregTidXOp, ReadPtxSregTidYOp, ReadPtxSregTidZOp,
+    Barrier0Op, ReadPtxSregCtaidXOp, ReadPtxSregCtaidYOp, ReadPtxSregCtaidZOp,
+    ReadPtxSregNctaidXOp, ReadPtxSregNctaidYOp, ReadPtxSregNtidXOp, ReadPtxSregNtidYOp,
+    ReadPtxSregNtidZOp, ReadPtxSregTidXOp, ReadPtxSregTidYOp, ReadPtxSregTidZOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -91,6 +91,7 @@ struct Lowering {
     current: Ptr<BasicBlock>,
     entry: Ptr<BasicBlock>,
     locals: HashMap<VariableKind, Value>,
+    shared: HashMap<VariableKind, Value>,
     /// The function body region, where extra basic blocks are inserted.
     func_region: Ptr<Region>,
     /// SSA map from CubeCL variable kind to its lowered value (or aggregate).
@@ -115,6 +116,19 @@ impl Lowering {
         match var.kind {
             VariableKind::Builtin(Builtin::AbsolutePos) => Ok(self.absolute_pos(ctx)),
             VariableKind::Builtin(Builtin::AbsolutePosX) => Ok(self.absolute_pos_x(ctx)),
+            VariableKind::Builtin(Builtin::UnitPosX) => {
+                Ok(self.sreg(ctx, ReadPtxSregTidXOp::get_concrete_op_info()))
+            }
+            VariableKind::Builtin(Builtin::UnitPosY) => {
+                Ok(self.sreg(ctx, ReadPtxSregTidYOp::get_concrete_op_info()))
+            }
+            VariableKind::Builtin(Builtin::CubePosX) => {
+                Ok(self.sreg(ctx, ReadPtxSregCtaidXOp::get_concrete_op_info()))
+            }
+            VariableKind::Builtin(Builtin::CubePosY) => {
+                Ok(self.sreg(ctx, ReadPtxSregCtaidYOp::get_concrete_op_info()))
+            }
+            VariableKind::Shared { alignment, .. } => self.shared_ptr(ctx, var, alignment),
             // Inline constants are materialised at the use site so the
             // definition dominates the use in every branch.
             VariableKind::Constant(c) => match c {
@@ -288,6 +302,50 @@ impl Lowering {
         op.deref(ctx).get_result(0)
     }
 
+    /// Create one static shared allocation per declaration, even when its
+    /// first use is in a loop or a conditional block.
+    fn shared_ptr(
+        &mut self,
+        ctx: &mut Context,
+        var: &Variable,
+        alignment: Option<usize>,
+    ) -> Result<Value, String> {
+        if let Some(&ptr) = self.shared.get(&var.kind) {
+            return Ok(ptr);
+        }
+        let count = var.ty.array_size();
+        if count == 0 || var.ty.vector_size() != 1 {
+            return Err("expected a non-empty scalar shared array".into());
+        }
+        let elem = abi::mir_elem_type(ctx, var.ty.elem_type())?;
+        let ty = MirPtrType::get_shared(ctx, elem, true).into();
+        let op = MirOperation::new(
+            ctx,
+            MirSharedAllocOp::get_concrete_op_info(),
+            vec![ty],
+            vec![],
+            vec![],
+            0,
+        );
+        let alloc = MirSharedAllocOp::new(op);
+        alloc.set_attr_elem_type(ctx, TypeAttr::new(elem));
+        let size_ty = IntegerType::get(ctx, 64, Signedness::Signless);
+        alloc.set_attr_size(
+            ctx,
+            IntegerAttr::new(
+                size_ty,
+                APInt::from_u64(count as u64, NonZero::new(64).unwrap()),
+            ),
+        );
+        if let Some(alignment) = alignment {
+            alloc.set_alignment_value(ctx, alignment as u64);
+        }
+        op.insert_at_front(self.entry, ctx);
+        let ptr = op.deref(ctx).get_result(0);
+        self.shared.insert(var.kind, ptr);
+        Ok(ptr)
+    }
+
     /// Load a 32-bit value from the info buffer at `index` (a u32-element
     /// offset, not bytes). The info buffer is the trailing GLOBAL `u32` pointer
     /// param laid out as `[scalars | static_meta | dynamic_meta]`: scalar
@@ -412,6 +470,7 @@ pub fn lower_kernel(
         current: entry,
         entry,
         locals: HashMap::new(),
+        shared: HashMap::new(),
         func_region,
         values: HashMap::new(),
         abs_pos: None,
@@ -568,9 +627,27 @@ fn lower_instruction(
     inst: &cubecl_core::ir::Instruction,
 ) -> Result<(), String> {
     match &inst.operation {
+        Operation::Operator(Operator::Cast(op)) => {
+            let value = state.resolve(ctx, &op.input)?;
+            let out = inst.out.ok_or("cast has no output variable")?;
+            if op.input.ty != out.ty || value.get_type(ctx) != state.i32_ty {
+                return Err("unsupported cast: expected the same 32-bit index type".into());
+            }
+            state.bind_val(ctx, inst.out, value)
+        }
         Operation::Copy(input) => {
             let value = state.resolve(ctx, input)?;
             state.bind_val(ctx, inst.out, value)
+        }
+        Operation::Synchronization(Synchronization::SyncCube) => {
+            emit(
+                ctx,
+                state.current,
+                Barrier0Op::get_concrete_op_info(),
+                vec![],
+                vec![],
+            );
+            Ok(())
         }
         Operation::Branch(Branch::RangeLoop(range)) => lower_range(ctx, state, range),
         // Slice aggregate construction folds to a virtual tuple: no op emitted.
@@ -632,7 +709,7 @@ fn lower_instruction(
         Operation::Memory(Memory::Index(op)) => {
             let base = state.resolve(ctx, &op.list)?;
             let index = state.resolve(ctx, &op.index)?;
-            let ptr_ty = abi::global_ptr_type(ctx, op.list.ty.elem_type())?;
+            let ptr_ty = base.get_type(ctx);
             let res = emit(
                 ctx,
                 state.current,
@@ -781,6 +858,20 @@ fn lower_instruction(
                 ctx,
                 state.current,
                 dialect_mir::ops::MirGeOp::get_concrete_op_info(),
+                vec![state.i1_ty],
+                vec![lhs, rhs],
+            )
+            .expect("comparison has a result");
+            state.bind_val(ctx, inst.out, result)
+        }
+
+        Operation::Comparison(Comparison::Equal(op)) => {
+            let lhs = state.resolve(ctx, &op.lhs)?;
+            let rhs = state.resolve(ctx, &op.rhs)?;
+            let result = emit(
+                ctx,
+                state.current,
+                dialect_mir::ops::MirEqOp::get_concrete_op_info(),
                 vec![state.i1_ty],
                 vec![lhs, rhs],
             )

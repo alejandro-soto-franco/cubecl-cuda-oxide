@@ -58,3 +58,28 @@ fn empty_reduction_and_partial_block() {
     let output = ops::matmul(&lhs, &weights).unwrap();
     assert_eq!(download::<ForgePtx>(output), expected);
 }
+
+#[test]
+fn tiled_products_and_sums_cover_odd_dimensions() {
+    const M: usize = 19;
+    const K: usize = 37;
+    const N: usize = 23;
+    let a: Vec<_> = (0..M * K).map(|i| (i % 11) as f32 - 5.).collect();
+    let b: Vec<_> = (0..K * N).map(|i| (i % 7) as f32 - 3.).collect();
+    let x = upload::<ForgePtx>(&a, [M, K]);
+    let y = upload::<ForgePtx>(&b, [K, N]);
+    let result = download::<ForgePtx>(ops::matmul(&x, &y).unwrap());
+    for (row, values) in result.chunks(N).enumerate() {
+        for (col, actual) in values.iter().enumerate() {
+            let expected: f32 = (0..K).map(|k| a[row * K + k] * b[k * N + col]).sum();
+            assert_eq!(*actual, expected, "row {row}, column {col}");
+        }
+    }
+
+    let col_sums: Vec<f32> = (0..K)
+        .map(|col| (0..M).map(|row| a[row * K + col]).sum())
+        .collect();
+    let row_sums: Vec<f32> = a.chunks(K).map(|row| row.iter().sum()).collect();
+    assert_eq!(download::<ForgePtx>(ops::sum_dim(&x, 0).unwrap()), col_sums);
+    assert_eq!(download::<ForgePtx>(ops::sum_dim(&x, 1).unwrap()), row_sums);
+}

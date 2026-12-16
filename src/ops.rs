@@ -13,50 +13,127 @@ pub type Tensor = CubeTensor<CudaOxideRuntime>;
 
 const BLOCK: u32 = 128;
 
+const TILE: usize = 16;
+const REDUCE_TILE: usize = 32;
+const REDUCE_LANES: usize = 8;
+
+#[allow(
+    clippy::collapsible_if,
+    reason = "Emit nested CubeCL guards instead of short-circuit IR"
+)]
 #[cube(launch_unchecked)]
-fn matrix_product(
+fn tiled_product(
     lhs: &[f32],
     rhs: &[f32],
     out: &mut [f32],
-    total: usize,
+    rows: usize,
     columns: usize,
     inner: usize,
+    tiles: usize,
     lhs_row: usize,
     lhs_col: usize,
     rhs_row: usize,
     rhs_col: usize,
+    #[comptime] rhs_inner_contiguous: bool,
 ) {
-    let pos = ABSOLUTE_POS;
-    if pos >= total {
-        terminate!();
+    let x = UNIT_POS_X as usize;
+    let y = UNIT_POS_Y as usize;
+    let row = (CUBE_POS_Y as usize) * TILE + y;
+    let column = (CUBE_POS_X as usize) * TILE + x;
+    let mut left = Shared::<[f32]>::new_slice(TILE * TILE);
+    let mut right = Shared::<[f32]>::new_slice(TILE * (TILE + 1));
+    let load_row = if rhs_inner_contiguous { x } else { y };
+    let load_col = if rhs_inner_contiguous { y } else { x };
+    let rhs_column = (CUBE_POS_X as usize) * TILE + load_col;
+    let mut sum = 0.0f32;
+    for tile in 0..tiles {
+        let lk = tile * TILE + x;
+        let rk = tile * TILE + load_row;
+        let mut a = 0.0f32;
+        let mut b = 0.0f32;
+        if row < rows {
+            if lk < inner {
+                a = lhs[row * lhs_row + lk * lhs_col];
+            }
+        }
+        if rhs_column < columns {
+            if rk < inner {
+                b = rhs[rk * rhs_row + rhs_column * rhs_col];
+            }
+        }
+        left[y * TILE + x] = a;
+        right[load_row * (TILE + 1) + load_col] = b;
+        sync_cube();
+        #[unroll]
+        for k in 0..TILE {
+            sum += left[y * TILE + k] * right[k * (TILE + 1) + x];
+        }
+        sync_cube();
     }
-    let row = pos / columns;
-    let column = pos % columns;
-    let mut acc = 0.0f32;
-    for k in 0..inner {
-        acc += lhs[row * lhs_row + k * lhs_col] * rhs[k * rhs_row + column * rhs_col];
+    if row < rows {
+        if column < columns {
+            out[row * columns + column] = sum;
+        }
     }
-    out[pos] = acc;
 }
 
+#[allow(
+    clippy::collapsible_if,
+    reason = "Emit nested CubeCL guards instead of short-circuit IR"
+)]
 #[cube(launch_unchecked)]
-fn axis_sum(
+fn parallel_axis_sum(
     input: &[f32],
     out: &mut [f32],
-    rows: usize,
-    columns: usize,
-    row_stride: usize,
-    col_stride: usize,
+    outer: usize,
+    inner: usize,
+    chunks: usize,
+    outer_stride: usize,
+    inner_stride: usize,
+    #[comptime] inner_contiguous: bool,
 ) {
-    let row = ABSOLUTE_POS;
-    if row >= rows {
-        terminate!();
-    }
+    let x = UNIT_POS_X as usize;
+    let y = UNIT_POS_Y as usize;
+    let row = if inner_contiguous {
+        (CUBE_POS_X as usize) * REDUCE_LANES + y
+    } else {
+        (CUBE_POS_X as usize) * REDUCE_TILE + x
+    };
+    let lane = if inner_contiguous { x } else { y };
+    let lanes = if inner_contiguous {
+        REDUCE_TILE
+    } else {
+        REDUCE_LANES
+    };
+    let mut scratch = Shared::<[f32]>::new_slice(REDUCE_TILE * REDUCE_LANES);
     let mut acc = 0.0f32;
-    for col in 0..columns {
-        acc += input[row * row_stride + col * col_stride];
+    if row < outer {
+        for chunk in 0..chunks {
+            let col = chunk * lanes + lane;
+            if col < inner {
+                acc += input[row * outer_stride + col * inner_stride];
+            }
+        }
     }
-    out[row] = acc;
+    scratch[y * REDUCE_TILE + x] = acc;
+    sync_cube();
+    if lane == 0 {
+        if row < outer {
+            let mut sum = 0.0f32;
+            if inner_contiguous {
+                #[unroll]
+                for k in 0..REDUCE_TILE {
+                    sum += scratch[y * REDUCE_TILE + k];
+                }
+            } else {
+                #[unroll]
+                for k in 0..REDUCE_LANES {
+                    sum += scratch[k * REDUCE_TILE + x];
+                }
+            }
+            out[row] = sum;
+        }
+    }
 }
 
 #[allow(
@@ -174,20 +251,30 @@ pub fn matmul(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor, String> {
         // SAFETY: Matrix validation bounds both read ranges. Each live thread
         // writes its own element in the newly allocated output.
         unsafe {
-            matrix_product::launch_unchecked(
+            tiled_product::launch_unchecked(
                 &lhs.client,
-                grid(total),
-                CubeDim::new_1d(BLOCK),
+                CubeCount::Static(
+                    right.cols.div_ceil(TILE as u32),
+                    left.rows.div_ceil(TILE as u32),
+                    1,
+                ),
+                CubeDim {
+                    x: TILE as u32,
+                    y: TILE as u32,
+                    z: 1,
+                },
                 BufferArg::from_raw_parts(lhs.handle.clone(), left.storage),
                 BufferArg::from_raw_parts(rhs.handle.clone(), right.storage),
                 BufferArg::from_raw_parts(out.handle.clone(), total as usize),
-                total as usize,
+                left.rows as usize,
                 right.cols as usize,
                 left.cols as usize,
+                (left.cols as usize).div_ceil(TILE),
                 left.row_stride as usize,
                 left.col_stride as usize,
                 right.row_stride as usize,
                 right.col_stride as usize,
+                right.row_stride < right.col_stride,
             );
         }
     }
@@ -218,20 +305,32 @@ pub fn sum_dim(input: &Tensor, axis: usize) -> Result<Tensor, String> {
         _ => return Err("sum_dim accepts axis 0 or 1".into()),
     };
     let (out, total) = output(input, rows, cols)?;
+    let inner_contiguous = inner_stride <= outer_stride;
+    let (outputs_per_block, lanes) = if inner_contiguous {
+        (REDUCE_LANES, REDUCE_TILE)
+    } else {
+        (REDUCE_TILE, REDUCE_LANES)
+    };
     if total != 0 {
         // SAFETY: Swapping the logical axes preserves the validated input
         // range. Each live thread writes one element of the fresh output.
         unsafe {
-            axis_sum::launch_unchecked(
+            parallel_axis_sum::launch_unchecked(
                 &input.client,
-                grid(total),
-                CubeDim::new_1d(BLOCK),
+                CubeCount::Static(total.div_ceil(outputs_per_block as u32), 1, 1),
+                CubeDim {
+                    x: REDUCE_TILE as u32,
+                    y: REDUCE_LANES as u32,
+                    z: 1,
+                },
                 BufferArg::from_raw_parts(input.handle.clone(), matrix.storage),
                 BufferArg::from_raw_parts(out.handle.clone(), total as usize),
                 outer as usize,
                 inner as usize,
+                (inner as usize).div_ceil(lanes),
                 outer_stride as usize,
                 inner_stride as usize,
+                inner_contiguous,
             );
         }
     }

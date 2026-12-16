@@ -15,7 +15,7 @@
 //! `1e-6` tolerance before it can be compared this way.
 //!
 use burn_backend::{Backend, TensorData, ops::FloatTensorOps, read_sync, tensor::FloatTensor};
-use cubecl_cuda_oxide::CudaOxide;
+use forge_ptx::CudaOxide;
 
 const N: usize = 4096;
 const FIXTURE: &str = concat!(

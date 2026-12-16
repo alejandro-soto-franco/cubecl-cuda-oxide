@@ -1,47 +1,26 @@
-//! Walk scalar elementwise CubeCL kernels into a
-//! dialect-mir module, driven from CubeCL IR.
+//! Lower the scalar CubeCL IR used by ForgePTX to cuda-oxide MIR.
 //!
-//! Beyond the elementwise-add spine (`out[pos] = a[pos] + b[pos]`, `f32`,
-//! `line_size = 1`) this also covers the metadata reads, slice-aggregate
-//! bookkeeping, and the bounds-check control flow that a real `Tensor::add`
-//! `KernelDefinition` carries:
-//!
-//! - `VariableKind::GlobalBuffer(id)` -> a GLOBAL `f32` pointer kernel param.
-//! - `VariableKind::GlobalScalar(id)` -> a u32 load from the scalar section
-//!   of the info buffer.
-//! - the trailing info buffer -> a GLOBAL `u32` pointer kernel param.
-//! - `Builtin::AbsolutePos` flattens the global grid. `AbsolutePosX` uses only x.
-//! - `Operation::ConstructAggregate` / `ExtractAggregateField` -> folded at
-//!   lowering time: an aggregate is a virtual tuple of already-lowered values,
-//!   so no MIR op or allocation is emitted (the slice offset is constant 0).
-//! - `Metadata::BufferLength { var: GlobalBuffer(i) }` -> a load from the info
-//!   buffer at `meta_base + i` (meta_base = padded scalar-section size in u32 slots; see `abi.rs`).
-//! - `Comparison::Lower` -> `mir.lt` (a direct `i1` `a < b`).
-//! - `Operator::And` / `Operator::Not` on `i1` -> `mir.bitand` / `mir.not`.
-//! - `Branch::If { cond, { Branch::Return } }` -> the `terminate!()` bounds
-//!   guard: a `mir.cond_br` splitting into a return block and a continue block.
-//! - `Memory::Index` -> `mir.ptr_offset`; `Memory::Load` -> `mir.load`;
-//!   `Memory::Store` -> `mir.store`. Add, subtract, multiply and f32 division lower to
-//!   their corresponding MIR arithmetic operations.
-//! - end of body -> `mir.return`.
-//!
-//! Every `Operation` (and nested `Arithmetic` / `Comparison` / `Operator` /
-//! `Branch` / `Memory` / `Metadata`) variant outside this set returns `Err`
-//! (fail loud); there is no panic and no silent skip.
+//! Plain-layout metadata comes from the info buffer. Scalar arithmetic and
+//! memory access become MIR operations. Exclusive u32 loops carry their
+//! induction variable as a block argument, and mutable locals use entry-block
+//! slots that LLVM can promote. Unsupported operations report the offending
+//! instruction instead of emitting a partial kernel.
 
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::num::NonZero;
 
 use cubecl_core::ir::{
-    Arithmetic, Branch, Builtin, Comparison, ConstantValue, ElemType, Memory, Metadata, Operation,
-    Operator, Variable, VariableKind,
+    Arithmetic, Branch, Builtin, Comparison, ConstantValue, ElemType, FloatKind, Memory, Metadata,
+    Operation, Operator, RangeLoop, Scope, UIntKind, Variable, VariableKind,
 };
 use cubecl_runtime::kernel::KernelDefinition;
 use dialect_mir::ops::{
-    MirAddOp, MirBitAndOp, MirConstantOp, MirCondBranchOp, MirDivOp, MirFuncOp, MirLoadOp, MirLtOp, MirMulOp,
-    MirNotOp, MirPtrOffsetOp, MirReturnOp, MirStoreOp, MirSubOp,
+    MirAddOp, MirAllocaOp, MirBitAndOp, MirCondBranchOp, MirConstantOp, MirDivOp,
+    MirFloatConstantOp, MirFuncOp, MirGotoOp, MirLoadOp, MirLtOp, MirMulOp, MirNotOp,
+    MirPtrOffsetOp, MirRemOp, MirReturnOp, MirStoreOp, MirSubOp,
 };
+use dialect_mir::types::MirPtrType;
 use dialect_nvvm::ops::{
     ReadPtxSregCtaidXOp, ReadPtxSregCtaidYOp, ReadPtxSregCtaidZOp, ReadPtxSregNctaidXOp,
     ReadPtxSregNctaidYOp, ReadPtxSregNtidXOp, ReadPtxSregNtidYOp, ReadPtxSregNtidZOp,
@@ -50,7 +29,7 @@ use dialect_nvvm::ops::{
 use pliron::{
     basic_block::BasicBlock,
     builtin::{
-        attributes::{IntegerAttr, TypeAttr},
+        attributes::{FPSingleAttr, IntegerAttr, TypeAttr},
         op_interfaces::{OperandSegmentInterface, SymbolOpInterface},
         types::{FunctionType, IntegerType, Signedness},
     },
@@ -58,7 +37,7 @@ use pliron::{
     op::{Op, OpObj},
     operation::Operation as MirOperation,
     region::Region,
-    r#type::TypeHandle,
+    r#type::{TypeHandle, Typed},
     utils::apint::APInt,
     value::Value,
 };
@@ -110,6 +89,8 @@ struct Lowering {
     /// The block ops are currently appended to. Starts as the entry block and
     /// moves to the continue block once a bounds-check branch splits the body.
     current: Ptr<BasicBlock>,
+    entry: Ptr<BasicBlock>,
+    locals: HashMap<VariableKind, Value>,
     /// The function body region, where extra basic blocks are inserted.
     func_region: Ptr<Region>,
     /// SSA map from CubeCL variable kind to its lowered value (or aggregate).
@@ -134,21 +115,52 @@ impl Lowering {
         match var.kind {
             VariableKind::Builtin(Builtin::AbsolutePos) => Ok(self.absolute_pos(ctx)),
             VariableKind::Builtin(Builtin::AbsolutePosX) => Ok(self.absolute_pos_x(ctx)),
-            // Inline constant operands (e.g. the `PlainLayout` slice offset
-            // `const 0`) are materialised on demand as a MIR constant. M1 only
-            // needs integer constants (slice offsets / indices, lowered into the
-            // `i32` index domain). Float/bool constant operands do not occur in
-            // `Tensor::add`, so they fail loud rather than guess a type.
+            // Inline constants are materialised at the use site so the
+            // definition dominates the use in every branch.
             VariableKind::Constant(c) => match c {
                 ConstantValue::Int(v) => Ok(self.iconst(ctx, v)),
                 ConstantValue::UInt(v) => Ok(self.iconst(ctx, v as i64)),
-                other => Err(format!(
-                    "unsupported constant operand {other:?}: only integer constants are lowered in M1"
-                )),
+                ConstantValue::Float(v)
+                    if var.ty.elem_type() == ElemType::Float(FloatKind::F32) =>
+                {
+                    let ty = abi::mir_elem_type(ctx, var.ty.elem_type())?;
+                    let op = MirOperation::new(
+                        ctx,
+                        MirFloatConstantOp::get_concrete_op_info(),
+                        vec![ty],
+                        vec![],
+                        vec![],
+                        0,
+                    );
+                    MirFloatConstantOp::new(op)
+                        .set_attr_float_value(ctx, FPSingleAttr::from(v as f32));
+                    op.insert_at_back(self.current, ctx);
+                    Ok(op.deref(ctx).get_result(0))
+                }
+                other => Err(format!("unsupported constant operand {other:?}")),
             },
             // `PlainLayout` length scalars are not kernel params; read them from
             // the info buffer at `info[id]` (the leading scalars section).
             VariableKind::GlobalScalar(id) => self.info_load(ctx, id as usize),
+            kind @ VariableKind::LocalMut { .. } => {
+                if let Some(Lowered::Val(index)) = self.values.get(&kind) {
+                    return Ok(*index);
+                }
+                let ptr = self
+                    .locals
+                    .get(&kind)
+                    .copied()
+                    .ok_or("uninitialised mutable local")?;
+                let ty = arith_result_type(ctx, self, var.ty.elem_type())?;
+                Ok(emit(
+                    ctx,
+                    self.current,
+                    MirLoadOp::get_concrete_op_info(),
+                    vec![ty],
+                    vec![ptr],
+                )
+                .expect("load has a result"))
+            }
             kind => match self.values.get(&kind) {
                 Some(Lowered::Val(v)) => Ok(*v),
                 Some(Lowered::Aggregate(_)) => {
@@ -307,9 +319,44 @@ impl Lowering {
     }
 
     /// Bind an instruction output variable to a single value.
-    fn bind_val(&mut self, out: Option<Variable>, value: Value) -> Result<(), String> {
+    fn bind_val(
+        &mut self,
+        ctx: &mut Context,
+        out: Option<Variable>,
+        value: Value,
+    ) -> Result<(), String> {
         let out = out.ok_or("value-producing operation has no output variable")?;
-        self.values.insert(out.kind, Lowered::Val(value));
+        if matches!(out.kind, VariableKind::LocalMut { .. }) {
+            if self.values.contains_key(&out.kind) {
+                return Err("cannot assign to a range induction variable".into());
+            }
+            let ty = arith_result_type(ctx, self, out.ty.elem_type())?;
+            if ty != value.get_type(ctx) {
+                return Err("mutable local assignment type mismatch".into());
+            }
+            let ptr = *self.locals.entry(out.kind).or_insert_with(|| {
+                let ptr_ty = MirPtrType::get_generic(ctx, ty, true).into();
+                let op = MirOperation::new(
+                    ctx,
+                    MirAllocaOp::get_concrete_op_info(),
+                    vec![ptr_ty],
+                    vec![],
+                    vec![],
+                    0,
+                );
+                op.insert_at_front(self.entry, ctx);
+                op.deref(ctx).get_result(0)
+            });
+            emit(
+                ctx,
+                self.current,
+                MirStoreOp::get_concrete_op_info(),
+                vec![],
+                vec![ptr, value],
+            );
+        } else {
+            self.values.insert(out.kind, Lowered::Val(value));
+        }
         Ok(())
     }
 }
@@ -323,7 +370,11 @@ pub fn lower_kernel(
     module_block: Ptr<BasicBlock>,
     kernel: &KernelDefinition,
 ) -> Result<(), String> {
-    if kernel.options.cluster_dim.is_some_and(|dim| (dim.x, dim.y, dim.z) != (1, 1, 1)) {
+    if kernel
+        .options
+        .cluster_dim
+        .is_some_and(|dim| (dim.x, dim.y, dim.z) != (1, 1, 1))
+    {
         return Err("unsupported kernel launch: CUDA clusters are unavailable".into());
     }
     let param_types = abi::kernel_param_types(ctx, kernel)?;
@@ -333,7 +384,14 @@ pub fn lower_kernel(
     // Function `(params...) -> void`.
     let func_type = FunctionType::get(ctx, param_types.clone(), vec![]);
     let func = {
-        let op = MirOperation::new(ctx, MirFuncOp::get_concrete_op_info(), vec![], vec![], vec![], 1);
+        let op = MirOperation::new(
+            ctx,
+            MirFuncOp::get_concrete_op_info(),
+            vec![],
+            vec![],
+            vec![],
+            1,
+        );
         let func = MirFuncOp::new(ctx, op, TypeAttr::new(func_type.into()));
         let name = entry_name(kernel);
         func.set_symbol_name(
@@ -352,6 +410,8 @@ pub fn lower_kernel(
 
     let mut state = Lowering {
         current: entry,
+        entry,
+        locals: HashMap::new(),
         func_region,
         values: HashMap::new(),
         abs_pos: None,
@@ -374,15 +434,7 @@ pub fn lower_kernel(
         state.info_ptr = Some(entry.deref(ctx).get_argument(n_buf));
     }
 
-    // Walk the body. Lowering errors are annotated with the offending
-    // instruction index and operation so a fail-loud `Err` pinpoints the op.
-    let instructions = kernel.body.instructions.borrow();
-    for (i, inst) in instructions.iter().enumerate() {
-        lower_instruction(ctx, &mut state, inst).map_err(|e| {
-            format!("{e} (while lowering body instruction {i}: {:?})", inst.operation)
-        })?;
-    }
-    drop(instructions);
+    lower_scope(ctx, &mut state, &kernel.body)?;
 
     // Terminate the final (continue) block with `return`.
     emit(
@@ -397,6 +449,118 @@ pub fn lower_kernel(
     Ok(())
 }
 
+/// A nested body can update existing mutable slots. SSA values and locals
+/// declared inside the body are out of scope after its control-flow edge.
+fn lower_region(
+    ctx: &mut Context,
+    state: &mut Lowering,
+    block: Ptr<BasicBlock>,
+    scope: &Scope,
+) -> Result<(), String> {
+    let values = state.values.clone();
+    let locals = state.locals.clone();
+    let abs_pos = state.abs_pos;
+    state.current = block;
+    lower_scope(ctx, state, scope)?;
+    state.values = values;
+    state.locals = locals;
+    state.abs_pos = abs_pos;
+    Ok(())
+}
+
+fn lower_scope(ctx: &mut Context, state: &mut Lowering, scope: &Scope) -> Result<(), String> {
+    for (i, inst) in scope.instructions.borrow().iter().enumerate() {
+        lower_instruction(ctx, state, inst).map_err(|error| {
+            format!(
+                "{error} (while lowering instruction {i}: {:?})",
+                inst.operation
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn new_block(ctx: &mut Context, state: &Lowering, args: Vec<TypeHandle>) -> Ptr<BasicBlock> {
+    let block = BasicBlock::new(ctx, None, args);
+    block.insert_at_back(state.func_region, ctx);
+    block
+}
+
+fn goto(ctx: &mut Context, from: Ptr<BasicBlock>, to: Ptr<BasicBlock>, args: Vec<Value>) {
+    MirOperation::new(
+        ctx,
+        MirGotoOp::get_concrete_op_info(),
+        vec![],
+        args,
+        vec![to],
+        0,
+    )
+    .insert_at_back(from, ctx);
+}
+
+fn cond_branch(
+    ctx: &mut Context,
+    from: Ptr<BasicBlock>,
+    cond: Value,
+    yes: Ptr<BasicBlock>,
+    no: Ptr<BasicBlock>,
+) {
+    let (operands, sizes) =
+        MirCondBranchOp::compute_segment_sizes(vec![vec![cond], vec![], vec![]]);
+    let op = MirOperation::new(
+        ctx,
+        MirCondBranchOp::get_concrete_op_info(),
+        vec![],
+        operands,
+        vec![yes, no],
+        0,
+    );
+    MirCondBranchOp::new(op).set_operand_segment_sizes(ctx, sizes);
+    op.insert_at_back(from, ctx);
+}
+
+/// Lower an exclusive u32 range with a unit step. The header argument carries
+/// the induction variable, which is in scope only within the loop body.
+fn lower_range(ctx: &mut Context, state: &mut Lowering, range: &RangeLoop) -> Result<(), String> {
+    if range.inclusive
+        || range.step.is_some()
+        || range.i.ty.elem_type() != ElemType::UInt(UIntKind::U32)
+    {
+        return Err("unsupported range: expected an exclusive u32 range with unit step".into());
+    }
+    let start = state.resolve(ctx, &range.start)?;
+    let end = state.resolve(ctx, &range.end)?;
+    let header = new_block(ctx, state, vec![state.i32_ty]);
+    let body = new_block(ctx, state, vec![]);
+    let exit = new_block(ctx, state, vec![]);
+    goto(ctx, state.current, header, vec![start]);
+    let index = header.deref(ctx).get_argument(0);
+    let cond = emit(
+        ctx,
+        header,
+        MirLtOp::get_concrete_op_info(),
+        vec![state.i1_ty],
+        vec![index, end],
+    )
+    .expect("comparison has a result");
+    cond_branch(ctx, header, cond, body, exit);
+    let previous = state.values.insert(range.i.kind, Lowered::Val(index));
+    lower_region(ctx, state, body, &range.scope)?;
+    match previous {
+        Some(previous) => {
+            state.values.insert(range.i.kind, previous);
+        }
+        None => {
+            state.values.remove(&range.i.kind);
+        }
+    }
+    let one = state.iconst(ctx, 1);
+    let next = state.addi(ctx, index, one);
+    goto(ctx, state.current, header, vec![next]);
+    state.current = exit;
+    Ok(())
+}
+
 /// Lower a single CubeCL instruction, extending the SSA map.
 fn lower_instruction(
     ctx: &mut Context,
@@ -404,6 +568,11 @@ fn lower_instruction(
     inst: &cubecl_core::ir::Instruction,
 ) -> Result<(), String> {
     match &inst.operation {
+        Operation::Copy(input) => {
+            let value = state.resolve(ctx, input)?;
+            state.bind_val(ctx, inst.out, value)
+        }
+        Operation::Branch(Branch::RangeLoop(range)) => lower_range(ctx, state, range),
         // Slice aggregate construction folds to a virtual tuple: no op emitted.
         Operation::ConstructAggregate(elements) => {
             let out = inst
@@ -418,9 +587,10 @@ fn lower_instruction(
         // Field extraction reads back the (already-lowered) aggregate element.
         Operation::ExtractAggregateField(op) => {
             let elem_var = match state.values.get(&op.aggregate.kind) {
-                Some(Lowered::Aggregate(elements)) => elements.get(op.field).copied().ok_or_else(
-                    || format!("aggregate field {} out of range", op.field),
-                )?,
+                Some(Lowered::Aggregate(elements)) => elements
+                    .get(op.field)
+                    .copied()
+                    .ok_or_else(|| format!("aggregate field {} out of range", op.field))?,
                 Some(Lowered::Val(_)) => {
                     return Err(format!(
                         "ExtractAggregateField on non-aggregate {:?}",
@@ -455,7 +625,7 @@ fn lower_instruction(
                 }
             };
             let len = state.info_load(ctx, state.meta_base + id)?;
-            state.bind_val(inst.out, len)
+            state.bind_val(ctx, inst.out, len)
         }
 
         // `&list[index]` -> ptr_offset (GEP) producing a GLOBAL f32 pointer.
@@ -471,7 +641,7 @@ fn lower_instruction(
                 vec![base, index],
             )
             .expect("ptr_offset has a result");
-            state.bind_val(inst.out, res)
+            state.bind_val(ctx, inst.out, res)
         }
 
         // `load(ptr)` -> mir.load.
@@ -486,7 +656,7 @@ fn lower_instruction(
                 vec![ptr_val],
             )
             .expect("load has a result");
-            state.bind_val(inst.out, res)
+            state.bind_val(ctx, inst.out, res)
         }
 
         // `store(ptr, value)` -> mir.store, operands [dest_ptr, value].
@@ -508,8 +678,16 @@ fn lower_instruction(
                 Arithmetic::Add(op) => (op, MirAddOp::get_concrete_op_info()),
                 Arithmetic::Sub(op) => (op, MirSubOp::get_concrete_op_info()),
                 Arithmetic::Mul(op) => (op, MirMulOp::get_concrete_op_info()),
-                Arithmetic::Div(op) if matches!(op.lhs.ty.elem_type(), ElemType::Float(_)) => {
+                Arithmetic::Div(op)
+                    if matches!(
+                        op.lhs.ty.elem_type(),
+                        ElemType::Float(_) | ElemType::UInt(UIntKind::U32)
+                    ) =>
+                {
                     (op, MirDivOp::get_concrete_op_info())
+                }
+                Arithmetic::Rem(op) if op.lhs.ty.elem_type() == ElemType::UInt(UIntKind::U32) => {
+                    (op, MirRemOp::get_concrete_op_info())
                 }
                 other => return Err(format!("unsupported operation: Arithmetic::{other:?}")),
             };
@@ -519,7 +697,7 @@ fn lower_instruction(
             let ty = arith_result_type(ctx, state, out.ty.elem_type())?;
             let res = emit(ctx, state.current, mir, vec![ty], vec![lhs, rhs])
                 .expect("binary arithmetic has a result");
-            state.bind_val(inst.out, res)
+            state.bind_val(ctx, inst.out, res)
         }
 
         // `lhs < rhs` -> mir.lt (a direct i1 result).
@@ -535,7 +713,7 @@ fn lower_instruction(
                 vec![lhs, rhs],
             )
             .expect("lt has a result");
-            state.bind_val(inst.out, res)
+            state.bind_val(ctx, inst.out, res)
         }
 
         // `lhs & rhs` on i1 predicates -> mir.bitand.
@@ -551,7 +729,7 @@ fn lower_instruction(
                 vec![lhs, rhs],
             )
             .expect("bitand has a result");
-            state.bind_val(inst.out, res)
+            state.bind_val(ctx, inst.out, res)
         }
 
         // `!val` on an i1 predicate -> mir.not.
@@ -566,62 +744,49 @@ fn lower_instruction(
                 vec![input],
             )
             .expect("not has a result");
-            state.bind_val(inst.out, res)
+            state.bind_val(ctx, inst.out, res)
         }
 
-        // `if cond { return }` (the terminate!() bounds guard) -> cond_br
-        // splitting into a return block and a continue block.
-        Operation::Branch(Branch::If(if_box)) => {
-            // Only the `terminate!()` shape is supported: the body must be a
-            // single `Branch::Return`. Anything else fails loud.
-            let body_is_return = {
-                let body = if_box.scope.instructions.borrow();
-                body.len() == 1
-                    && matches!(body[0].operation, Operation::Branch(Branch::Return))
-            };
-            if !body_is_return {
-                return Err(
-                    "unsupported Branch::If body: only terminate!() (a single Branch::Return) is supported"
-                        .to_string(),
+        Operation::Branch(Branch::If(branch)) => {
+            let cond = state.resolve(ctx, &branch.cond)?;
+            let (yes, next) = (new_block(ctx, state, vec![]), new_block(ctx, state, vec![]));
+            cond_branch(ctx, state.current, cond, yes, next);
+            let body = branch.scope.instructions.borrow();
+            let returns =
+                body.len() == 1 && matches!(body[0].operation, Operation::Branch(Branch::Return));
+            drop(body);
+            if returns {
+                emit(
+                    ctx,
+                    yes,
+                    MirReturnOp::get_concrete_op_info(),
+                    vec![],
+                    vec![],
                 );
+            } else {
+                lower_region(ctx, state, yes, &branch.scope)?;
+                goto(ctx, state.current, next, vec![]);
             }
-
-            let cond = state.resolve(ctx, &if_box.cond)?;
-
-            // True side: return block.
-            let ret_block = BasicBlock::new(ctx, None, vec![]);
-            ret_block.insert_at_back(state.func_region, ctx);
-            emit(
-                ctx,
-                ret_block,
-                MirReturnOp::get_concrete_op_info(),
-                vec![],
-                vec![],
-            );
-
-            // False side: continue block, where the rest of the body lands.
-            let cont_block = BasicBlock::new(ctx, None, vec![]);
-            cont_block.insert_at_back(state.func_region, ctx);
-
-            let (flat, sizes) =
-                MirCondBranchOp::compute_segment_sizes(vec![vec![cond], vec![], vec![]]);
-            let br = MirOperation::new(
-                ctx,
-                MirCondBranchOp::get_concrete_op_info(),
-                vec![],
-                flat,
-                vec![ret_block, cont_block],
-                0,
-            );
-            MirCondBranchOp::new(br).set_operand_segment_sizes(ctx, sizes);
-            br.insert_at_back(state.current, ctx);
-
-            state.current = cont_block;
+            state.current = next;
             Ok(())
         }
 
         // Loud failure on every other branch op.
         Operation::Branch(other) => Err(format!("unsupported operation: Branch::{other:?}")),
+
+        Operation::Comparison(Comparison::GreaterEqual(op)) => {
+            let lhs = state.resolve(ctx, &op.lhs)?;
+            let rhs = state.resolve(ctx, &op.rhs)?;
+            let result = emit(
+                ctx,
+                state.current,
+                dialect_mir::ops::MirGeOp::get_concrete_op_info(),
+                vec![state.i1_ty],
+                vec![lhs, rhs],
+            )
+            .expect("comparison has a result");
+            state.bind_val(ctx, inst.out, result)
+        }
 
         // Loud failure on every other comparison op.
         Operation::Comparison(other) => {

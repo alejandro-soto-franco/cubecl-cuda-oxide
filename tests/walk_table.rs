@@ -18,7 +18,7 @@ use pliron::context::{Context, Ptr};
 use pliron::linked_list::ContainsLinkedList;
 use pliron::op::Op;
 
-use cubecl_cuda_oxide::compiler::walk;
+use forge_ptx::compiler::walk;
 
 /// The module's single top-level block, created if the module has none.
 /// Mirrors the private helper in `src/compiler/mod.rs`: `mark_kernel_entry`

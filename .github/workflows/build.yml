@@ -28,7 +28,10 @@ jobs:
       - run: cargo test --locked --all-features --no-run
       - run: cargo test --locked --all-features --lib --test walk_table
       - run: cargo test --locked --test parity reference_fixture_is_correct
-      - name: Assemble the fused tensor-core kernel
+      - name: Assemble the TF32 kernels
         run: |
-          ptxas -arch=sm_90 src/ops/tensor_core.ptx -o "$RUNNER_TEMP/forge-sm90.cubin"
-          ptxas -arch=sm_120 src/ops/tensor_core.ptx -o "$RUNNER_TEMP/forge-sm120.cubin"
+          for kernel in tensor_core tensor_core_tiled; do
+            for arch in sm_90 sm_120; do
+              ptxas -arch="$arch" "src/ops/$kernel.ptx" -o "$RUNNER_TEMP/$kernel-$arch.cubin"
+            done
+          done

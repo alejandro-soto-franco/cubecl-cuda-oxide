@@ -48,8 +48,10 @@ Expect small rounding differences from summing the logits directly.
 
 Use `ops::tf32_linear` to opt into Tensor Core matmul on compute capability
 9.0 or newer. It rounds the operands to TF32, accumulates in `f32`, and can
-apply bias and ReLU before storing each result. This kernel uses embedded
-PTX and runs through ForgePTX's CUDA runtime.
+apply bias and ReLU before storing each result. The tiled kernel requires
+16-byte aligned inputs, full tiles and contiguous strides along the inner
+dimension. Other layouts use the affine kernel. Both kernels run as embedded
+PTX through ForgePTX's CUDA runtime.
 
 ## Build and verify
 
@@ -61,8 +63,17 @@ cargo test --locked --test parity live_parity_oxide_vs_nvrtc -- --ignored
 GPU tests require a CUDA device with compute capability 9.0 or newer. The
 PTX assembly tests use `ptxas` with `sm_120` support. The live comparison and
 the Iris example also require NVRTC. GitHub Actions builds every test target
-and runs the CPU tests. It also assembles the Tensor Core kernel for `sm_90`
-and `sm_120`.
+and runs the CPU tests. It also assembles both TF32 kernels for `sm_90` and
+`sm_120`. To regenerate the tiled kernel after editing its CUDA source, run
+the following command with CUDA 12.9.
+
+```sh
+nvcc -arch=compute_90 -ptx src/ops/tensor_core_tiled.cu -o src/ops/tensor_core_tiled.ptx
+sed -i -e 's/^\.version 8\.8$/.version 8.0/' -e '${/^$/d;}' src/ops/tensor_core_tiled.ptx
+```
+
+The kernel uses PTX 8.0 instructions. The second command keeps its minimum
+PTX version consistent with the affine kernel.
 
 The [source repository](https://github.com/alejandro-soto-franco/cubecl-cuda-oxide)
 keeps its original URL. Use the `forge-ptx` package name when depending on the
@@ -104,10 +115,32 @@ The trace starts after warm-up. Divide the summed kernel durations by the
 iteration count for GPU time per workload. The program also prints a warm
 host timer that includes dispatch and synchronisation.
 
+### Tiled TF32
+
+In v0.3.0 each 16 × 8 warp tile loaded and rounded its own operands. With
+tiling, each block computes a 64 × 64 output tile using 128-bit global
+loads. Four warps reuse the rounded inputs in shared
+memory. For the 512 × 1024 by 1024 × 1024 matmul, the tile geometry reduces
+requested operand loads and conversions from about 101 million elements to
+17 million, before accounting for GPU caching.
+
+Warm GPU time on an RTX 5060 Laptop GPU. Each result is the median of three
+Nsight Systems captures. Each capture timed 60 iterations and the run order
+rotated between captures. All paths used TF32 operands and FP32 accumulation.
+
+| Workload | ForgePTX v0.3.0 (ms) | Tiled ForgePTX (ms) | Stock Burn CUDA (ms) |
+| --- | ---: | ---: | ---: |
+| TF32 matmul | 0.398 | 0.097 | 0.177 |
+| Fused TF32 MLP and column sums | 0.654 | 0.185 | 0.310 |
+
+The tiled matmul matched all 524,288 stock CUDA outputs. The largest
+absolute differences for the MLP were `1.52e-6` on logits and `1.91e-5`
+on column sums.
+
+### v0.3.0 measurements
+
 On an RTX 5060 Laptop GPU, the column-sum rewrite cut ForgePTX's warm FP32
-GPU time by 31%. In TF32 the fused ForgePTX model went from seven launches
-on stock CUDA to three, while stock CUDA completed the workload in less
-than half as much GPU time.
+GPU time by 31%.
 
 | Workload | ForgePTX cold (ms) | Burn CUDA cold (ms) | ForgePTX warm GPU (ms) | Burn CUDA warm GPU (ms) |
 | --- | ---: | ---: | ---: | ---: |

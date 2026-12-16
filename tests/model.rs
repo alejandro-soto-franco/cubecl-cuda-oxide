@@ -114,6 +114,45 @@ fn tf32_operands_round_before_multiplication() {
 }
 
 #[test]
+fn tf32_full_tiles_match_rounded_cpu_reference() {
+    const M: usize = 64;
+    const K: usize = 64;
+    const N: usize = 128;
+    let input: Vec<_> = (0..M * K)
+        .map(|i| ((i * 17 % 179) as f32 - 84.0) / 139.0)
+        .collect();
+    let weights: Vec<_> = (0..N * K)
+        .map(|i| ((i * 19 % 173) as f32 - 80.0) / 151.0)
+        .collect();
+    let bias: Vec<_> = (0..N).map(|i| (i as f32 - 71.0) / 71.0).collect();
+    let x = upload::<ForgePtx>(&input, [M, K]);
+    let w = ForgePtx::float_swap_dims(upload::<ForgePtx>(&weights, [N, K]), 0, 1);
+    let b = upload::<ForgePtx>(&bias, [1, N]);
+    let output = download::<ForgePtx>(ops::tf32_linear(&x, &w, Some(&b), true).unwrap());
+
+    // Round finite test inputs to nearest, ties to even, by dropping 13 fraction bits.
+    let round_tf32 = |value: f32| {
+        let bits = value.to_bits();
+        f64::from(f32::from_bits(
+            (bits + 0xfff + ((bits >> 13) & 1)) & !0x1fff,
+        ))
+    };
+    assert_eq!(output.len(), M * N);
+    for (row, values) in output.as_chunks::<N>().0.iter().enumerate() {
+        for (col, &actual) in values.iter().enumerate() {
+            let dot = (0..K)
+                .map(|k| round_tf32(input[row * K + k]) * round_tf32(weights[col * K + k]))
+                .sum::<f64>();
+            let expected = (dot as f32 + bias[col]).max(0.0);
+            assert!(
+                (expected - actual).abs() < 2e-6,
+                "row {row}, column {col}: {actual} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
 fn column_sum_rewrite_matches_materialised_linear_layer() {
     let hidden = upload::<ForgePtx>(&[1., -2., 3., 4., -5., 6.], [3, 2]);
     let weights = upload::<ForgePtx>(&[2., -1., 3., 5.], [2, 2]);

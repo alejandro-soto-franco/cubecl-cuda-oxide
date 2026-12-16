@@ -1,4 +1,4 @@
-//! Walk a CubeCL `KernelDefinition` for the full `Tensor::add` op surface into a
+//! Walk scalar elementwise CubeCL kernels into a
 //! dialect-mir module, driven from CubeCL IR.
 //!
 //! Beyond the elementwise-add spine (`out[pos] = a[pos] + b[pos]`, `f32`,
@@ -7,10 +7,10 @@
 //! `KernelDefinition` carries:
 //!
 //! - `VariableKind::GlobalBuffer(id)` -> a GLOBAL `f32` pointer kernel param.
-//! - `VariableKind::GlobalScalar(id)` -> a by-value `i32` kernel param (the
-//!   `PlainLayout` length scalars).
+//! - `VariableKind::GlobalScalar(id)` -> a u32 load from the scalar section
+//!   of the info buffer.
 //! - the trailing info buffer -> a GLOBAL `u32` pointer kernel param.
-//! - `Builtin::AbsolutePos` -> `ctaid.x * ntid.x + tid.x`.
+//! - `Builtin::AbsolutePos` flattens the global grid. `AbsolutePosX` uses only x.
 //! - `Operation::ConstructAggregate` / `ExtractAggregateField` -> folded at
 //!   lowering time: an aggregate is a virtual tuple of already-lowered values,
 //!   so no MIR op or allocation is emitted (the slice offset is constant 0).
@@ -21,7 +21,8 @@
 //! - `Branch::If { cond, { Branch::Return } }` -> the `terminate!()` bounds
 //!   guard: a `mir.cond_br` splitting into a return block and a continue block.
 //! - `Memory::Index` -> `mir.ptr_offset`; `Memory::Load` -> `mir.load`;
-//!   `Memory::Store` -> `mir.store`; `Arithmetic::Add` -> `mir.add`.
+//!   `Memory::Store` -> `mir.store`. Add, subtract, multiply and f32 division lower to
+//!   their corresponding MIR arithmetic operations.
 //! - end of body -> `mir.return`.
 //!
 //! Every `Operation` (and nested `Arithmetic` / `Comparison` / `Operator` /
@@ -38,8 +39,8 @@ use cubecl_core::ir::{
 };
 use cubecl_runtime::kernel::KernelDefinition;
 use dialect_mir::ops::{
-    MirAddOp, MirBitAndOp, MirConstantOp, MirCondBranchOp, MirFuncOp, MirLoadOp, MirLtOp, MirMulOp,
-    MirNotOp, MirPtrOffsetOp, MirReturnOp, MirStoreOp,
+    MirAddOp, MirBitAndOp, MirConstantOp, MirCondBranchOp, MirDivOp, MirFuncOp, MirLoadOp, MirLtOp, MirMulOp,
+    MirNotOp, MirPtrOffsetOp, MirReturnOp, MirStoreOp, MirSubOp,
 };
 use dialect_nvvm::ops::{
     ReadPtxSregCtaidXOp, ReadPtxSregCtaidYOp, ReadPtxSregCtaidZOp, ReadPtxSregNctaidXOp,
@@ -131,8 +132,8 @@ impl Lowering {
     /// scalar value and fail loud.
     fn resolve(&mut self, ctx: &mut Context, var: &Variable) -> Result<Value, String> {
         match var.kind {
-            VariableKind::Builtin(Builtin::AbsolutePos)
-            | VariableKind::Builtin(Builtin::AbsolutePosX) => Ok(self.absolute_pos(ctx)),
+            VariableKind::Builtin(Builtin::AbsolutePos) => Ok(self.absolute_pos(ctx)),
+            VariableKind::Builtin(Builtin::AbsolutePosX) => Ok(self.absolute_pos_x(ctx)),
             // Inline constant operands (e.g. the `PlainLayout` slice offset
             // `const 0`) are materialised on demand as a MIR constant. M1 only
             // needs integer constants (slice offsets / indices, lowered into the
@@ -182,10 +183,8 @@ impl Lowering {
             return v;
         }
         // Per-dimension absolute positions: ctaid.d * ntid.d + tid.d.
-        let tid_x = self.sreg(ctx, ReadPtxSregTidXOp::get_concrete_op_info());
         let tid_y = self.sreg(ctx, ReadPtxSregTidYOp::get_concrete_op_info());
         let tid_z = self.sreg(ctx, ReadPtxSregTidZOp::get_concrete_op_info());
-        let ctaid_x = self.sreg(ctx, ReadPtxSregCtaidXOp::get_concrete_op_info());
         let ctaid_y = self.sreg(ctx, ReadPtxSregCtaidYOp::get_concrete_op_info());
         let ctaid_z = self.sreg(ctx, ReadPtxSregCtaidZOp::get_concrete_op_info());
         let ntid_x = self.sreg(ctx, ReadPtxSregNtidXOp::get_concrete_op_info());
@@ -194,10 +193,7 @@ impl Lowering {
         let nctaid_x = self.sreg(ctx, ReadPtxSregNctaidXOp::get_concrete_op_info());
         let nctaid_y = self.sreg(ctx, ReadPtxSregNctaidYOp::get_concrete_op_info());
 
-        let ap_x = {
-            let m = self.muli(ctx, ctaid_x, ntid_x);
-            self.addi(ctx, m, tid_x)
-        };
+        let ap_x = self.absolute_pos_x(ctx);
         let ap_y = {
             let m = self.muli(ctx, ctaid_y, ntid_y);
             self.addi(ctx, m, tid_y)
@@ -223,6 +219,14 @@ impl Lowering {
 
         self.abs_pos = Some(idx);
         idx
+    }
+
+    fn absolute_pos_x(&mut self, ctx: &mut Context) -> Value {
+        let tid = self.sreg(ctx, ReadPtxSregTidXOp::get_concrete_op_info());
+        let ctaid = self.sreg(ctx, ReadPtxSregCtaidXOp::get_concrete_op_info());
+        let ntid = self.sreg(ctx, ReadPtxSregNtidXOp::get_concrete_op_info());
+        let offset = self.muli(ctx, ctaid, ntid);
+        self.addi(ctx, offset, tid)
     }
 
     /// Read a 32-bit special register (tid/ctaid/ntid/nctaid component).
@@ -319,6 +323,9 @@ pub fn lower_kernel(
     module_block: Ptr<BasicBlock>,
     kernel: &KernelDefinition,
 ) -> Result<(), String> {
+    if kernel.options.cluster_dim.is_some_and(|dim| (dim.x, dim.y, dim.z) != (1, 1, 1)) {
+        return Err("unsupported kernel launch: CUDA clusters are unavailable".into());
+    }
     let param_types = abi::kernel_param_types(ctx, kernel)?;
     let i32_ty: TypeHandle = IntegerType::get(ctx, 32, Signedness::Signless).into();
     let i1_ty: TypeHandle = IntegerType::get(ctx, 1, Signedness::Signless).into();
@@ -496,23 +503,22 @@ fn lower_instruction(
             Ok(())
         }
 
-        // `lhs + rhs` -> mir.add. Add appears in two domains in a real
-        // `Tensor::add`: the f32 element sum (`a + b`) and the integer index
-        // arithmetic `slice_offset + ABSOLUTE_POS` (u32, lowered into the i32
-        // index domain that `ptr_offset`/`ABSOLUTE_POS` already use).
-        Operation::Arithmetic(Arithmetic::Add(op)) => {
+        Operation::Arithmetic(arithmetic) => {
+            let (op, mir) = match arithmetic {
+                Arithmetic::Add(op) => (op, MirAddOp::get_concrete_op_info()),
+                Arithmetic::Sub(op) => (op, MirSubOp::get_concrete_op_info()),
+                Arithmetic::Mul(op) => (op, MirMulOp::get_concrete_op_info()),
+                Arithmetic::Div(op) if matches!(op.lhs.ty.elem_type(), ElemType::Float(_)) => {
+                    (op, MirDivOp::get_concrete_op_info())
+                }
+                other => return Err(format!("unsupported operation: Arithmetic::{other:?}")),
+            };
             let lhs = state.resolve(ctx, &op.lhs)?;
             let rhs = state.resolve(ctx, &op.rhs)?;
-            let out = inst.out.ok_or("Arithmetic::Add has no output variable")?;
+            let out = inst.out.ok_or("binary arithmetic has no output variable")?;
             let ty = arith_result_type(ctx, state, out.ty.elem_type())?;
-            let res = emit(
-                ctx,
-                state.current,
-                MirAddOp::get_concrete_op_info(),
-                vec![ty],
-                vec![lhs, rhs],
-            )
-            .expect("add has a result");
+            let res = emit(ctx, state.current, mir, vec![ty], vec![lhs, rhs])
+                .expect("binary arithmetic has a result");
             state.bind_val(inst.out, res)
         }
 
@@ -627,11 +633,6 @@ fn lower_instruction(
 
         // Loud failure on every other metadata op.
         Operation::Metadata(other) => Err(format!("unsupported operation: Metadata::{other:?}")),
-
-        // Loud failure on every other arithmetic op.
-        Operation::Arithmetic(other) => {
-            Err(format!("unsupported operation: Arithmetic::{other:?}"))
-        }
 
         // Loud failure on every other memory op.
         Operation::Memory(other) => Err(format!("unsupported operation: Memory::{other:?}")),

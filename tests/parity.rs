@@ -14,7 +14,7 @@
 //! A kernel that does contain a multiply-add needs contraction disabled or a
 //! `1e-6` tolerance before it can be compared this way.
 //!
-use burn_backend::{Backend, TensorData, read_sync};
+use burn_backend::{Backend, TensorData, ops::FloatTensorOps, read_sync, tensor::FloatTensor};
 use cubecl_cuda_oxide::CudaOxide;
 
 const N: usize = 4096;
@@ -47,11 +47,22 @@ fn run_add<B: Backend>(a: &[f32], b: &[f32]) -> Vec<f32>
 where
     B::Device: Default,
 {
+    run_binary::<B>(a, b, B::float_add)
+}
+
+fn run_binary<B: Backend>(
+    a: &[f32],
+    b: &[f32],
+    op: fn(FloatTensor<B>, FloatTensor<B>) -> FloatTensor<B>,
+) -> Vec<f32>
+where
+    B::Device: Default,
+{
     let device = B::Device::default();
     let n = a.len();
     let ta = B::float_from_data(TensorData::new(a.to_vec(), [n]), &device);
     let tb = B::float_from_data(TensorData::new(b.to_vec(), [n]), &device);
-    let tc = B::float_add(ta, tb);
+    let tc = op(ta, tb);
     read_sync(B::float_into_data(tc))
         .expect("read back failed")
         .to_vec::<f32>()
@@ -63,11 +74,6 @@ where
 /// reference is committed), so CI without an nvrtc toolchain still validates it.
 #[test]
 fn cuda_oxide_add_matches_nvrtc_reference() {
-    // SAFETY: single-threaded test setup, before any backend work.
-    unsafe {
-        std::env::set_var("CUDA_OXIDE_TARGET", "sm_120");
-    }
-
     let (a, b) = seeded_inputs(N);
     let out = run_add::<CudaOxide>(&a, &b);
 
@@ -103,11 +109,6 @@ fn cuda_oxide_add_matches_nvrtc_reference() {
 #[test]
 fn cuda_oxide_add_bounds_check_oob_threads() {
     const N_OOB: usize = 4097; // not a multiple of cube_dim=256; last block has 255 oob threads
-    // SAFETY: single-threaded test setup, before any backend work.
-    unsafe {
-        std::env::set_var("CUDA_OXIDE_TARGET", "sm_120");
-    }
-
     let (a, b) = seeded_inputs(N_OOB);
     let out = run_add::<CudaOxide>(&a, &b);
 
@@ -182,10 +183,6 @@ fn live_parity_oxide_vs_nvrtc() {
 #[ignore = "latency measurement, run on demand"]
 fn jit_latency() {
     use std::time::Instant;
-    // SAFETY: single-threaded test setup.
-    unsafe {
-        std::env::set_var("CUDA_OXIDE_TARGET", "sm_120");
-    }
     let (a, b) = seeded_inputs(N);
 
     fn time_one<B: Backend>(a: &[f32], b: &[f32]) -> (f64, f64)
@@ -218,4 +215,37 @@ fn jit_latency() {
     eprintln!("backend     cold      warm");
     eprintln!("cuda-oxide  {ox_cold:8.3}  {ox_warm:8.3}");
     eprintln!("nvrtc       {nv_cold:8.3}  {nv_warm:8.3}");
+}
+
+
+/// Exercise signed zeros, subnormals and a partial final block for both operations.
+#[test]
+fn cuda_oxide_sub_mul_and_div_match_cpu() {
+    let (mut a, mut b) = seeded_inputs(4097);
+    a[..4].copy_from_slice(&[-0.0, 0.0, f32::MIN_POSITIVE, 1.0]);
+    b[..4].copy_from_slice(&[0.0, -0.0, 0.5, f32::INFINITY]);
+
+    for (actual, expected) in [
+        (
+            run_binary::<CudaOxide>(&a, &b, CudaOxide::float_sub),
+            a.iter().zip(&b).map(|(a, b)| a - b).collect::<Vec<_>>(),
+        ),
+        (
+            run_binary::<CudaOxide>(&a, &b, CudaOxide::float_mul),
+            a.iter().zip(&b).map(|(a, b)| a * b).collect::<Vec<_>>(),
+        ),
+        (
+            run_binary::<CudaOxide>(&a, &b, CudaOxide::float_div),
+            a.iter().zip(&b).map(|(a, b)| a / b).collect::<Vec<_>>(),
+        ),
+    ] {
+        assert_eq!(actual.len(), expected.len());
+        for (i, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            if expected.is_nan() {
+                assert!(actual.is_nan(), "element {i}: expected NaN, got {actual}");
+            } else {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "element {i}");
+            }
+        }
+    }
 }

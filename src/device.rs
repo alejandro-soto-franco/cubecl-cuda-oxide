@@ -41,7 +41,6 @@ impl DeviceOps for CudaDevice {
             DType::F32,
             DType::I32,
             DType::Bool(BoolStore::U8),
-            None::<DType>,
             Default::default(),
         )
     }

@@ -1,40 +1,10 @@
 //! Kernel ABI: mapping CubeCL `KernelDefinition` buffers/scalars to the
 //! dialect-mir function-parameter types the walk builds the entry block from.
 //!
-//! ## Parameter order (full `Tensor::add` surface)
-//!
-//! The kernel signature is, in order:
-//!
-//! 1. **Buffer pointers.** Each global buffer becomes one `MirPtrType` in the
-//!    GLOBAL address space, in declaration order (`kernel.buffers[0]` -> param
-//!    0, ...). The pointee is the buffer's element type (`f32` only for M1).
-//!    Every buffer pointer is `is_mutable = true`: `KernelArg` carries no
-//!    per-buffer visibility, so we take the writable superset, which still
-//!    permits loads from read-only inputs.
-//! 2. **Scalar values.** Each `ScalarKernelArg { ty: U32, count }` expands to
-//!    `count` by-value `i32` (signless 32-bit) params. These are the
-//!    `PlainLayout` length scalars CubeCL registers, one per view. M1 supports
-//!    `u32` scalars only; any other scalar element type is rejected loudly.
-//! 3. **Info buffer.** When the kernel carries any scalar, a trailing GLOBAL,
-//!    read-only `u32` pointer is appended: the info buffer the CUDA server
-//!    binds last (`cubecl-cuda/src/compute/server.rs`: buffers, then info).
-//!
-//! ## Info-buffer layout (findings sections 4/5)
-//!
-//! ```text
-//! info[0 .. meta_base)                         = scalar section (padded to 8 bytes)
-//! info[meta_base .. meta_base + buffers_len)   = static per-buffer lengths
-//! ```
-//!
-//! `meta_base` is the padded scalar-section size in u32 slots (see
-//! `meta_base_index`). `Metadata::BufferLength { var: GlobalBuffer(i) }` therefore
-//! reads `info[meta_base + i]`. The dynamic (shape/stride) section is empty
-//! because no buffer carries extended metadata in this kernel.
-//!
-//! `convert_function_type` in mir-lower lowers each `MirPtrType` to a single
-//! `.param .u64` and each scalar integer to a by-value `.param`, so the PTX
-//! entry's parameters are the buffer base addresses, the scalar lengths, then
-//! the info-buffer base address, in this order.
+//! Each buffer contributes one global pointer in declaration order. CubeCL
+//! packs u32 scalars into the trailing info buffer, followed by static buffer
+//! lengths. Each scalar group is padded to eight bytes. The ABI rejects
+//! tensor maps, vector buffers and extended shape or stride metadata.
 
 use cubecl_core::ir::{ElemType, FloatKind, StorageType, UIntKind};
 use cubecl_runtime::kernel::KernelDefinition;
@@ -110,9 +80,8 @@ pub(crate) fn has_info_buffer(kernel: &KernelDefinition) -> bool {
     scalars_count(kernel) > 0
 }
 
-/// Kernel-parameter types: buffer pointers, then `u32` scalar values, then the
-/// info-buffer pointer (when scalars are present). Rejects tensor maps and
-/// non-`u32` scalars, which are out of M1 scope.
+/// Kernel-parameter types in launch order: buffer pointers followed by the
+/// optional info-buffer pointer.
 pub(crate) fn kernel_param_types(
     ctx: &mut Context,
     kernel: &KernelDefinition,
@@ -141,12 +110,14 @@ pub(crate) fn kernel_param_types(
     // (no per-scalar binding; `grid_constants` is disabled so info is a plain
     // GLOBAL `u32` device pointer). The walk reads each `GlobalScalar(id)` from
     // `info[id]` accordingly.
-    let s_count = scalars_count(kernel);
     let mut params = Vec::with_capacity(kernel.buffers.len() + 1);
     for buffer in &kernel.buffers {
+        if buffer.has_extended_meta || buffer.ty.vector_size() != 1 {
+            return Err(format!("unsupported buffer layout for argument {}: expected scalar storage without extended metadata", buffer.id));
+        }
         params.push(global_ptr_type(ctx, buffer.ty.elem_type())?);
     }
-    if s_count > 0 {
+    if has_info_buffer(kernel) {
         params.push(info_ptr_type(ctx));
     }
     Ok(params)

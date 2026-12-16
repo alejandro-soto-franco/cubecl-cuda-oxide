@@ -162,10 +162,9 @@ impl DeviceService for CudaOxideServer {
         // uploads the info buffer to device memory and binds it as a normal
         // resource (`buffers ++ info`). Re-enabling grid constants is an M2 ABI
         // task (matching cubecl-cpp's `__grid_constant__` parameter lowering).
-        let _ = arch_version;
         let grid_constants = false;
 
-        let cuda_ctx = CudaOxideContext::new(grid_constants, device_props.clone(), ctx);
+        let cuda_ctx = CudaOxideContext::new(grid_constants, device_props.clone(), ctx, arch_version);
         let logger = Arc::new(ServerLogger::default());
         let policy = PitchedMemoryLayoutPolicy::new(device_props.memory.alignment as usize);
         let utilities = ServerUtilities::new(device_props, logger, (), policy);
@@ -191,7 +190,6 @@ impl DeviceService for CudaOxideServer {
 /// types, so the crate carries no C++ compiler dependency.
 fn register_supported_types(props: &mut DeviceProperties) {
     props.register_address_type(AddressType::U32);
-    props.register_address_type(AddressType::U64);
 
     let supported_types = [
         ElemType::UInt(UIntKind::U8),

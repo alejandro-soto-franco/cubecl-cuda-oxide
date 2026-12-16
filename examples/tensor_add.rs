@@ -1,9 +1,8 @@
-//! Run a Burn elementwise `add` end to end on the GPU (RTX 5060 Laptop,
-//! sm_120) through the pure-Rust cuda-oxide PTX path.
+//! Run a Burn elementwise addition on the selected GPU through cuda-oxide.
 //!
 //! Run with:
 //! ```bash
-//! CUDA_OXIDE_TARGET=sm_120 cargo run --example tensor_add
+//! cargo run --locked --example tensor_add
 //! ```
 //!
 //! Expected output: `[11.0, 22.0, 33.0, 44.0]` with no assertion failure.
@@ -25,13 +24,6 @@ use burn_backend::{TensorData, read_sync};
 use cubecl_cuda_oxide::{CudaOxide, CudaOxideDevice};
 
 fn main() {
-    // The compiler hardcodes `sm_120`; set the env var so the intent is explicit
-    // and consistent with any future env-driven target override.
-    // SAFETY: single-threaded, set before any backend/runtime work begins.
-    unsafe {
-        std::env::set_var("CUDA_OXIDE_TARGET", "sm_120");
-    }
-
     let device = CudaOxideDevice::default();
 
     let a = <CudaOxide as FloatTensorOps<CudaOxide>>::float_from_data(
@@ -43,12 +35,12 @@ fn main() {
         &device,
     );
 
-    // The actual GPU launch: cuda-oxide PTX, loaded via cudarc, executed on sm_120.
+    // The actual GPU launch: cuda-oxide PTX, loaded via cudarc, executed on the selected device.
     let c = CudaOxide::float_add(a, b);
 
     let data = read_sync(CudaOxide::float_into_data(c)).expect("read back failed");
     println!("{data:?}");
 
     data.assert_eq(&TensorData::from([11.0f32, 22.0, 33.0, 44.0]), true);
-    println!("OK: Burn `float_add` ran on the GPU via cuda-oxide PTX (sm_120)");
+    println!("OK: Burn `float_add` ran on the GPU via cuda-oxide PTX");
 }

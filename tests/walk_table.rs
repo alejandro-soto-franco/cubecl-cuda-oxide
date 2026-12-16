@@ -399,13 +399,13 @@ fn build_aggregate_kernel() -> KernelDefinition {
     kernel("aggregate_kernel", vec![a, b, out], 1, scope)
 }
 
-/// An unsupported op (`Arithmetic::Mul`) to prove fail-loud fires.
+/// An unsupported op (`Arithmetic::Rem`) to prove fail-loud fires.
 fn build_unsupported_kernel() -> KernelDefinition {
     let a = local(0);
     let out = local(1);
     let scope = Scope::root(false);
     scope.instructions.borrow_mut().push(Instruction::new(
-        Arithmetic::Mul(BinaryOperands { lhs: a, rhs: a }),
+        Arithmetic::Rem(BinaryOperands { lhs: a, rhs: a }),
         out,
     ));
     kernel("unsupported_kernel", vec![f32_buffer(0)], 0, scope)
@@ -498,4 +498,18 @@ fn spine_add_lowers_and_validates() {
 
     let (ok, stderr) = ptxas_accepts(&ptx, "sm_120");
     assert!(ok, "ptxas rejected PTX:\nstderr:\n{stderr}\n\nPTX:\n{text}");
+}
+
+
+#[test]
+fn rejects_layouts_the_scalar_abi_cannot_represent() {
+    let mut kernel = build_spine_add_kernel();
+    kernel.buffers[0].has_extended_meta = true;
+    let error = lower_to_ptx(&kernel).expect_err("extended metadata must be rejected");
+    assert!(error.contains("unsupported buffer layout"), "{error}");
+
+    kernel.buffers[0].has_extended_meta = false;
+    kernel.options.cluster_dim = Some(CubeDim { x: 2, y: 1, z: 1 });
+    let error = lower_to_ptx(&kernel).expect_err("CUDA clusters must be rejected");
+    assert!(error.contains("CUDA clusters"), "{error}");
 }

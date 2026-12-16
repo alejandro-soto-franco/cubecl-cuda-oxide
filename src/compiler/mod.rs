@@ -22,11 +22,7 @@ use pliron::op::Op;
 pub mod abi;
 pub mod walk;
 
-/// PTX target architecture, read from `CUDA_OXIDE_TARGET`. Defaults to
-/// `sm_120`: the M1 spine, the parity fixtures, and `spine_add_lowers_and_validates`
-/// all assume this target, and every measured result in the README is against
-/// it. `sm_80` (a plausible-looking "lowest common denominator" default) would
-/// silently retarget every one of those.
+/// Default target for callers compiling without an attached device.
 const DEFAULT_TARGET: &str = "sm_120";
 
 /// PTX produced by the cuda-oxide pipeline. The CubeCL `Compiler::Representation`
@@ -49,7 +45,16 @@ impl fmt::Display for PtxRepresentation {
 
 /// CubeCL compiler backend targeting cuda-oxide's PTX pipeline.
 #[derive(Debug, Clone, Default)]
-pub struct CudaOxideCompiler;
+pub struct CudaOxideCompiler {
+    device_arch: Option<u32>,
+}
+
+impl CudaOxideCompiler {
+    /// Select the target reported by the device that will load the generated PTX.
+    pub(crate) fn for_device(device_arch: u32) -> Self {
+        Self { device_arch: Some(device_arch) }
+    }
+}
 
 impl Compiler for CudaOxideCompiler {
     type Representation = PtxRepresentation;
@@ -112,7 +117,10 @@ impl Compiler for CudaOxideCompiler {
         // lowering should report the lowering error, not an unrelated target
         // parse failure.
         let target_text =
-            std::env::var("CUDA_OXIDE_TARGET").unwrap_or_else(|_| DEFAULT_TARGET.to_string());
+            std::env::var("CUDA_OXIDE_TARGET").unwrap_or_else(|_| match self.device_arch {
+                Some(arch) => format!("sm_{arch}"),
+                None => DEFAULT_TARGET.to_string(),
+            });
         let target = Target::parse(&target_text).map_err(|error| CompilationError::Generic {
             reason: format!(
                 "invalid CUDA_OXIDE_TARGET ({:?}): {error}",
@@ -233,7 +241,7 @@ mod tests {
         let kernel = minimal_kernel("test_oxide_kernel");
         let expected_name = walk::entry_name(&kernel);
 
-        let mut compiler = CudaOxideCompiler;
+        let mut compiler = CudaOxideCompiler::default();
         // M1 only accepts U32 addressing; pass the matching StorageType.
         let addr_ty = StorageType::Scalar(ElemType::UInt(UIntKind::U32));
         let repr = compiler

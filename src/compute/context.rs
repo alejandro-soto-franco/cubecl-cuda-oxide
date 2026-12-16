@@ -27,6 +27,7 @@ use cubecl_common::cache::CacheOption;
 pub(crate) struct CudaOxideContext {
     pub context: *mut CUctx_st,
     pub module_names: HashMap<KernelId, CompiledKernel>,
+    compiler: CudaOxideCompiler,
     ptx_cache: Option<CompilationCache<StableHash, PtxCacheEntry>>,
     pub timestamps: TimestampProfiler,
     /// Whether the device supports grid constants (`__grid_constant__`), which
@@ -54,18 +55,26 @@ impl CudaOxideContext {
         grid_constants: bool,
         properties: DeviceProperties,
         context: *mut CUctx_st,
+        device_arch: u32,
     ) -> Self {
         Self {
             context,
             module_names: HashMap::new(),
+            compiler: CudaOxideCompiler::for_device(device_arch),
             ptx_cache: {
                 use cubecl_runtime::config::RuntimeConfig;
                 let config = cubecl_runtime::config::CubeClRuntimeConfig::get();
-                if let Some(cache) = &config.compilation.cache {
+                // Keep this PTX separate from NVRTC and other GPU architectures.
+                // An explicit target override bypasses the device-specific cache.
+                if let Some(cache) = &config.compilation.cache
+                    && std::env::var_os("CUDA_OXIDE_TARGET").is_none()
+                {
                     let root = cache.root();
                     Some(CompilationCache::new(
                         "ptx",
-                        CacheOption::default().name("cuda").root(root),
+                        CacheOption::default()
+                            .name(format!("cuda-oxide-{}-sm_{device_arch}", env!("CARGO_PKG_VERSION")))
+                            .root(root),
                     ))
                 } else {
                     None
@@ -91,6 +100,9 @@ impl CudaOxideContext {
         mode: ExecutionMode,
         logger: Arc<ServerLogger>,
     ) -> Result<(), LaunchError> {
+        validate_cube_dim(&self.properties, kernel_id)?;
+        validate_units(&self.properties, kernel_id)?;
+
         let hash = if let Some(cache) = &self.ptx_cache {
             let hash = kernel_id.stable_hash();
 
@@ -113,11 +125,8 @@ impl CudaOxideContext {
 
         log::trace!("Compiling kernel");
 
-        validate_cube_dim(&self.properties, kernel_id)?;
-        validate_units(&self.properties, kernel_id)?;
-
         let kernel_compiled =
-            kernel.compile(&mut Default::default(), &(), mode, kernel.address_type())?;
+            kernel.compile(&mut self.compiler, &(), mode, kernel.address_type())?;
 
         let cube_dim = kernel_compiled.cube_dim;
 

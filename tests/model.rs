@@ -83,3 +83,44 @@ fn tiled_products_and_sums_cover_odd_dimensions() {
     assert_eq!(download::<ForgePtx>(ops::sum_dim(&x, 0).unwrap()), col_sums);
     assert_eq!(download::<ForgePtx>(ops::sum_dim(&x, 1).unwrap()), row_sums);
 }
+
+#[test]
+fn tf32_odd_tiles_with_bias_and_relu_match_cpu() {
+    const M: usize = 19;
+    const K: usize = 21;
+    const N: usize = 35;
+    let a: Vec<f32> = (0..M * K).map(|i| (i % 11) as f32 - 5.).collect();
+    let b: Vec<f32> = (0..K * N).map(|i| (i % 7) as f32 - 3.).collect();
+    let bias: Vec<f32> = (0..N).map(|i| (i % 13) as f32 - 6.).collect();
+    let input = upload::<ForgePtx>(&a, [M, K]);
+    let weights = ForgePtx::float_swap_dims(upload::<ForgePtx>(&b, [N, K]), 0, 1);
+    let bias_gpu = upload::<ForgePtx>(&bias, [1, N]);
+    let got =
+        download::<ForgePtx>(ops::tf32_linear(&input, &weights, Some(&bias_gpu), true).unwrap());
+    for (row, values) in got.chunks(N).enumerate() {
+        for (col, actual) in values.iter().enumerate() {
+            let expected = (0..K).map(|k| a[row * K + k] * b[col * K + k]).sum::<f32>() + bias[col];
+            assert_eq!(*actual, expected.max(0.0), "row {row}, column {col}");
+        }
+    }
+}
+
+#[test]
+fn tf32_operands_round_before_multiplication() {
+    let input = upload::<ForgePtx>(&[1.0003], [1, 1]);
+    let weight = upload::<ForgePtx>(&[1.0003], [1, 1]);
+    let output = ops::tf32_linear(&input, &weight, None, false).unwrap();
+    assert_eq!(download::<ForgePtx>(output), [1.0]);
+}
+
+#[test]
+fn column_sum_rewrite_matches_materialised_linear_layer() {
+    let hidden = upload::<ForgePtx>(&[1., -2., 3., 4., -5., 6.], [3, 2]);
+    let weights = upload::<ForgePtx>(&[2., -1., 3., 5.], [2, 2]);
+    let bias = upload::<ForgePtx>(&[7., -2.], [1, 2]);
+    let product = ops::matmul(&hidden, &weights).unwrap();
+    let logits = ops::bias_activation(&product, &bias, false).unwrap();
+    let expected = download::<ForgePtx>(ops::sum_dim(&logits, 0).unwrap());
+    let result = ops::linear_column_sums(&hidden, &weights, &bias).unwrap();
+    assert_eq!(download::<ForgePtx>(result), expected);
+}

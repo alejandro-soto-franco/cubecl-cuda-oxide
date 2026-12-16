@@ -22,6 +22,10 @@ enum Case {
     Rows,
     Columns,
     Mlp,
+    Rewritten,
+    Tf32Matmul,
+    Tf32Mlp,
+    F32Mlp,
 }
 
 fn host_data(len: usize, seed: u32) -> Vec<f32> {
@@ -65,19 +69,65 @@ impl<B: Backend> Workload<B> {
 fn forge(w: &Workload<ForgePtx>, case: Case) -> ops::Tensor {
     match case {
         Case::Matmul => ops::matmul(&w.x, &w.w1).unwrap(),
+        Case::Tf32Matmul => ops::tf32_linear(&w.x, &w.w1, None, false).unwrap(),
+        Case::Tf32Mlp => ops::sum_dim(&forge_tf32_logits(w), 0).unwrap(),
         Case::Rows => ops::sum_dim(&w.x, 1).unwrap(),
         Case::Columns => ops::sum_dim(&w.x, 0).unwrap(),
-        Case::Mlp => ops::sum_dim(&forge_logits(w), 0).unwrap(),
+        Case::Mlp | Case::F32Mlp => ops::sum_dim(&forge_logits(w), 0).unwrap(),
+        Case::Rewritten => {
+            let hidden =
+                ops::bias_activation(&ops::matmul(&w.x, &w.w1).unwrap(), &w.b1, true).unwrap();
+            ops::linear_column_sums(&hidden, &w.w2, &w.b2).unwrap()
+        }
     }
 }
 
 fn stock(w: &Workload<Cuda>, case: Case) -> FloatTensor<Cuda> {
     match case {
-        Case::Matmul => Cuda::float_matmul(w.x.clone(), w.w1.clone()),
+        Case::Matmul | Case::Tf32Matmul => Cuda::float_matmul(w.x.clone(), w.w1.clone()),
         Case::Rows => Cuda::float_sum_dim(w.x.clone(), 1),
         Case::Columns => Cuda::float_sum_dim(w.x.clone(), 0),
-        Case::Mlp => Cuda::float_sum_dim(stock_logits(w), 0),
+        Case::Mlp | Case::Tf32Mlp => Cuda::float_sum_dim(stock_logits(w, Cuda::float_matmul), 0),
+        Case::F32Mlp => Cuda::float_sum_dim(stock_logits(w, stock_f32_matmul), 0),
+        Case::Rewritten => {
+            let hidden = Cuda::relu(Cuda::float_add(
+                stock_f32_matmul(w.x.clone(), w.w1.clone()),
+                w.b1.clone(),
+            ));
+            let reduced = Cuda::float_sum_dim(hidden, 0);
+            let bias = Cuda::float_mul_scalar(w.b2.clone(), (ROWS as f32).into());
+            Cuda::float_add(stock_f32_matmul(reduced, w.w2.clone()), bias)
+        }
     }
+}
+
+// CubeK's stock CUDA scalar strategy avoids the default TF32 staging.
+fn stock_f32_matmul(lhs: FloatTensor<Cuda>, rhs: FloatTensor<Cuda>) -> FloatTensor<Cuda> {
+    use burn_backend::{DType, cubecl::dtype_to_storage_type};
+    use cubek::{
+        matmul::{
+            definition::{MatmulElems, MatmulGlobalElems},
+            launch::{Strategy, launch_ref},
+        },
+        std::InputBinding,
+    };
+    let dtype = dtype_to_storage_type(DType::F32);
+    let out = burn_cubecl::kernel::matmul::init_matmul_output(&lhs, &rhs, DType::F32);
+    let mut types = MatmulElems::from_globals(&MatmulGlobalElems {
+        lhs: dtype,
+        rhs: dtype,
+        out: dtype,
+    });
+    launch_ref(
+        &Strategy::Naive,
+        &out.client,
+        InputBinding::new(lhs.binding(), dtype),
+        InputBinding::new(rhs.binding(), dtype),
+        out.clone().binding(),
+        &mut types,
+    )
+    .unwrap();
+    out
 }
 
 fn forge_logits(w: &Workload<ForgePtx>) -> ops::Tensor {
@@ -85,12 +135,20 @@ fn forge_logits(w: &Workload<ForgePtx>) -> ops::Tensor {
     ops::bias_activation(&ops::matmul(&hidden, &w.w2).unwrap(), &w.b2, false).unwrap()
 }
 
-fn stock_logits(w: &Workload<Cuda>) -> FloatTensor<Cuda> {
+fn forge_tf32_logits(w: &Workload<ForgePtx>) -> ops::Tensor {
+    let hidden = ops::tf32_linear(&w.x, &w.w1, Some(&w.b1), true).unwrap();
+    ops::tf32_linear(&hidden, &w.w2, Some(&w.b2), false).unwrap()
+}
+
+fn stock_logits(
+    w: &Workload<Cuda>,
+    matmul: impl Fn(FloatTensor<Cuda>, FloatTensor<Cuda>) -> FloatTensor<Cuda>,
+) -> FloatTensor<Cuda> {
     let hidden = Cuda::relu(Cuda::float_add(
-        Cuda::float_matmul(w.x.clone(), w.w1.clone()),
+        matmul(w.x.clone(), w.w1.clone()),
         w.b1.clone(),
     ));
-    Cuda::float_add(Cuda::float_matmul(hidden, w.w2.clone()), w.b2.clone())
+    Cuda::float_add(matmul(hidden, w.w2.clone()), w.b2.clone())
 }
 
 fn measure<B: Backend>(
@@ -145,19 +203,36 @@ fn download<B: Backend>(tensor: FloatTensor<B>) -> Vec<f32> {
 fn parity(case: Case) {
     let f = Workload::new(&Default::default());
     let s = Workload::new(&Default::default());
-    if matches!(case, Case::Mlp) {
+    if matches!(case, Case::Mlp | Case::Tf32Mlp | Case::F32Mlp) {
+        let matmul = if matches!(case, Case::F32Mlp) {
+            stock_f32_matmul
+        } else {
+            Cuda::float_matmul
+        };
         compare(
             "logits",
-            download::<ForgePtx>(forge_logits(&f)),
-            download::<Cuda>(stock_logits(&s)),
+            download::<ForgePtx>(if matches!(case, Case::Tf32Mlp) {
+                forge_tf32_logits(&f)
+            } else {
+                forge_logits(&f)
+            }),
+            download::<Cuda>(stock_logits(&s, matmul)),
             2e-5,
         );
     }
     let atol = match case {
-        Case::Matmul => 1e-4,
-        Case::Mlp => 3e-4,
+        Case::Matmul | Case::Tf32Matmul => 1e-4,
+        Case::Mlp | Case::Tf32Mlp | Case::F32Mlp | Case::Rewritten => 3e-4,
         _ => 2e-5,
     };
+    if matches!(case, Case::Rewritten) {
+        compare(
+            "rewrite versus original ForgePTX",
+            download::<ForgePtx>(forge(&f, case)),
+            download::<ForgePtx>(forge(&f, Case::Mlp)),
+            3e-4,
+        );
+    }
     compare(
         "output",
         download::<ForgePtx>(forge(&f, case)),
@@ -184,7 +259,7 @@ fn main() {
     let args: Vec<_> = env::args().collect();
     assert!(
         (4..=5).contains(&args.len()),
-        "usage: benchmark forge|stock|parity matmul|rows|cols|mlp cold|warm|trace [iterations]"
+        "usage: benchmark forge|stock|parity matmul|rows|cols|mlp|rewrite|tf32-matmul|tf32-mlp|f32-mlp cold|warm|trace [iterations]"
     );
     let kind = args[3].as_str();
     assert!(matches!(kind, "cold" | "warm" | "trace"));
@@ -193,6 +268,10 @@ fn main() {
         "rows" => Case::Rows,
         "cols" => Case::Columns,
         "mlp" => Case::Mlp,
+        "rewrite" => Case::Rewritten,
+        "tf32-matmul" => Case::Tf32Matmul,
+        "tf32-mlp" => Case::Tf32Mlp,
+        "f32-mlp" => Case::F32Mlp,
         _ => panic!("unknown workload"),
     };
     let reps = args

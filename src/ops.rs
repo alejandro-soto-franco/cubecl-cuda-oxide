@@ -7,6 +7,8 @@ use cubecl_core::zspace::metadata::Metadata;
 use cubecl_runtime::server::MemoryLayoutDescriptor;
 
 use crate::CudaOxideRuntime;
+mod tensor_core;
+pub use tensor_core::tf32_linear;
 
 /// Burn tensor storage used by the ForgePTX runtime.
 pub type Tensor = CubeTensor<CudaOxideRuntime>;
@@ -150,6 +152,7 @@ fn linear_activation(
     row_stride: usize,
     col_stride: usize,
     bias_stride: usize,
+    repetitions: u32,
     #[comptime] relu: bool,
 ) {
     let pos = ABSOLUTE_POS;
@@ -158,7 +161,8 @@ fn linear_activation(
     }
     let row = pos / columns;
     let col = pos % columns;
-    let mut value = input[row * row_stride + col * col_stride] + bias[col * bias_stride];
+    let mut value =
+        input[row * row_stride + col * col_stride] + bias[col * bias_stride] * repetitions as f32;
     if relu {
         if value < 0.0 {
             value = 0.0;
@@ -339,6 +343,33 @@ pub fn sum_dim(input: &Tensor, axis: usize) -> Result<Tensor, String> {
 
 /// Add a one-row f32 bias to every row and optionally apply ReLU.
 pub fn bias_activation(input: &Tensor, bias: &Tensor, relu: bool) -> Result<Tensor, String> {
+    scaled_bias(input, bias, 1, relu)
+}
+
+/// Apply a linear layer to the sum of its input rows. This computes the
+/// column sums of the layer output without constructing the full matrix.
+/// The rewrite is for finite, non-empty batches. Compare floating-point
+/// results with a tolerance because the order of operations changes.
+pub fn linear_column_sums(
+    input: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+) -> Result<Tensor, String> {
+    let rows = Matrix::from_tensor(input)?.rows;
+    if rows == 0 {
+        return Err("the linear column-sum rewrite requires at least one input row".into());
+    }
+    let reduced = sum_dim(input, 0)?;
+    let product = matmul(&reduced, weight)?;
+    scaled_bias(&product, bias, rows, false)
+}
+
+fn scaled_bias(
+    input: &Tensor,
+    bias: &Tensor,
+    repetitions: u32,
+    relu: bool,
+) -> Result<Tensor, String> {
     let x = Matrix::from_tensor(input)?;
     let b = Matrix::from_tensor(bias)?;
     if b.rows != 1 || b.cols != x.cols || input.device != bias.device {
@@ -361,6 +392,7 @@ pub fn bias_activation(input: &Tensor, bias: &Tensor, relu: bool) -> Result<Tens
                 x.row_stride as usize,
                 x.col_stride as usize,
                 b.col_stride as usize,
+                repetitions,
                 relu,
             );
         }

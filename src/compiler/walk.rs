@@ -630,9 +630,27 @@ fn lower_instruction(
         Operation::Operator(Operator::Cast(op)) => {
             let value = state.resolve(ctx, &op.input)?;
             let out = inst.out.ok_or("cast has no output variable")?;
-            if op.input.ty != out.ty || value.get_type(ctx) != state.i32_ty {
-                return Err("unsupported cast: expected the same 32-bit index type".into());
+            if op.input.ty == out.ty && value.get_type(ctx) == state.i32_ty {
+                return state.bind_val(ctx, inst.out, value);
             }
+            if op.input.ty.elem_type() != ElemType::UInt(UIntKind::U32)
+                || out.ty.elem_type() != ElemType::Float(FloatKind::F32)
+            {
+                return Err("unsupported cast: expected a 32-bit index or u32 to f32".into());
+            }
+            let ty = abi::mir_elem_type(ctx, out.ty.elem_type())?;
+            let cast = MirOperation::new(
+                ctx,
+                dialect_mir::ops::MirCastOp::get_concrete_op_info(),
+                vec![ty],
+                vec![value],
+                vec![],
+                0,
+            );
+            dialect_mir::ops::MirCastOp::new(cast)
+                .set_attr_cast_kind(ctx, dialect_mir::attributes::MirCastKindAttr::IntToFloat);
+            cast.insert_at_back(state.current, ctx);
+            let value = cast.deref(ctx).get_result(0);
             state.bind_val(ctx, inst.out, value)
         }
         Operation::Copy(input) => {

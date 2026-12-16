@@ -38,8 +38,18 @@ A transpose or a zero-stride broadcast can be passed directly. Output is
 contiguous. For contiguous scalar arithmetic, use Burn’s backend traits.
 
 Matmul reuses input tiles in block-local shared memory. Reductions assign
-several threads to each output and combine the partial sums. Both operations
-work on rank-two `f32` tensors with affine layouts.
+several threads to each output and combine the partial sums.
+
+Use `ops::linear_column_sums` when all you need from the final linear layer
+is its column sums. It sums the hidden rows before multiplying by the final
+weights, then adds the bias scaled by the batch size. This avoids allocating
+the logits matrix. The rewrite assumes finite inputs and a non-empty batch.
+Expect small rounding differences from summing the logits directly.
+
+Use `ops::tf32_linear` to opt into Tensor Core matmul on compute capability
+9.0 or newer. It rounds the operands to TF32, accumulates in `f32`, and can
+apply bias and ReLU before storing each result. This kernel uses embedded
+PTX and runs through ForgePTX's CUDA runtime.
 
 ## Build and verify
 
@@ -48,8 +58,11 @@ cargo test --locked --all-features
 cargo test --locked --test parity live_parity_oxide_vs_nvrtc -- --ignored
 ```
 
-GPU tests require a CUDA device. The PTX assembly tests use `ptxas` with
-`sm_120` support. The live comparison and the Iris example also require NVRTC.
+GPU tests require a CUDA device with compute capability 9.0 or newer. The
+PTX assembly tests use `ptxas` with `sm_120` support. The live comparison and
+the Iris example also require NVRTC. GitHub Actions builds every test target
+and runs the CPU tests. It also assembles the Tensor Core kernel for `sm_90`
+and `sm_120`.
 
 The [source repository](https://github.com/alejandro-soto-franco/cubecl-cuda-oxide)
 keeps its original URL. Use the `forge-ptx` package name when depending on the
@@ -68,23 +81,46 @@ derives from CubeCL's CUDA backend at revision `1d628d7e`.
 ## Benchmark
 
 `cargo build --locked --release --example benchmark` builds a comparison
-against stock Burn CUDA. Choose `forge` or `stock` as the backend and `matmul`, `rows`, `cols` or
-`mlp` as the workload. The workload uses 512 inputs and runs a
-1024 → 1024 → 512 network with transposed weight views.
+against stock Burn CUDA. The benchmark runs a 1024 → 1024 → 512 network
+over 512 rows with transposed weight views. The `f32-mlp` and `rewrite`
+cases use FP32 throughout and force CubeK's scalar matmul strategy on the
+stock backend. For `tf32-matmul` and `tf32-mlp`, Burn CUDA used its default
+matmul with TF32 operands and FP32 accumulation on the test GPU.
 
 Run each cold sample in a fresh process. The timer begins after upload and
 ends after GPU synchronisation. It includes compilation and module load
 as well as the first launch.
 
 ```sh
-CUDA_CACHE_DISABLE=1 target/release/examples/benchmark forge matmul cold
+CUDA_CACHE_DISABLE=1 target/release/examples/benchmark forge tf32-matmul cold
 CUDA_CACHE_DISABLE=1 nsys profile --trace=cuda --sample=none --cpuctxsw=none \
-  --capture-range=cudaProfilerApi --capture-range-end=stop --output=forge-matmul \
-  target/release/examples/benchmark forge matmul trace 40
-nsys stats --report cuda_gpu_kern_sum forge-matmul.nsys-rep
-target/release/examples/benchmark parity matmul cold
+  --capture-range=cudaProfilerApi --capture-range-end=stop --output=forge-tf32-matmul \
+  target/release/examples/benchmark forge tf32-matmul trace 40
+nsys stats --report cuda_gpu_kern_sum forge-tf32-matmul.nsys-rep
+target/release/examples/benchmark parity tf32-matmul cold
 ```
 
 The trace starts after warm-up. Divide the summed kernel durations by the
 iteration count for GPU time per workload. The program also prints a warm
 host timer that includes dispatch and synchronisation.
+
+On an RTX 5060 Laptop GPU, the column-sum rewrite cut ForgePTX's warm FP32
+GPU time by 31%. In TF32 the fused ForgePTX model went from seven launches
+on stock CUDA to three, while stock CUDA completed the workload in less
+than half as much GPU time.
+
+| Workload | ForgePTX cold (ms) | Burn CUDA cold (ms) | ForgePTX warm GPU (ms) | Burn CUDA warm GPU (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| FP32 MLP and column sums | 186.6 | 378.6 | 1.536 | 3.622 |
+| FP32 MLP with column-sum rewrite | 194.1 | 330.8 | 1.055 | 2.370 |
+| TF32 matmul | 27.8 | 181.1 | 0.393 | 0.162 |
+| TF32 MLP and column sums | 125.8 | 367.0 | 0.609 | 0.291 |
+
+For each cold figure, take the median of five fresh processes with the CUDA
+driver cache disabled. Warm figures sum the GPU kernel durations over 40
+iterations after warm-up and divide by 40.
+
+All 524,288 TF32 matmul outputs matched. Against stock CUDA, the largest
+absolute error was `1.52e-6` on TF32 logits and `1.91e-5` on their column
+sums. The FP32 column-sum rewrite changed the ForgePTX sums by at most
+`1.15e-5`.

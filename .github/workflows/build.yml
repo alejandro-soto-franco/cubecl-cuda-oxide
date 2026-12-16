@@ -11,8 +11,22 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: cargo check --locked --all-targets --all-features
-      - run: cargo test --locked --test walk_table rejects_layouts_the_scalar_abi_cannot_represent
+      - name: Install the compiler test tools
+        run: |
+          rustup component add llvm-tools
+          python3 -m venv "$RUNNER_TEMP/cuda-tools"
+          "$RUNNER_TEMP/cuda-tools/bin/pip" install nvidia-cuda-nvcc-cu12==12.9.86
+          ptxas_path=$(find "$RUNNER_TEMP/cuda-tools" -type f -name ptxas -print -quit)
+          test -n "$ptxas_path"
+          dirname "$ptxas_path" >> "$GITHUB_PATH"
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --all-features --no-run
+      - run: cargo test --locked --all-features --lib --test walk_table
+      - run: cargo test --locked --test parity reference_fixture_is_correct
+      - name: Assemble the fused tensor-core kernel
+        run: |
+          ptxas -arch=sm_90 src/ops/tensor_core.ptx -o "$RUNNER_TEMP/forge-sm90.cubin"
+          ptxas -arch=sm_120 src/ops/tensor_core.ptx -o "$RUNNER_TEMP/forge-sm120.cubin"

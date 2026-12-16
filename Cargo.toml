@@ -1,6 +1,6 @@
 [package]
 name = "forge-ptx"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.98.1"
 repository = "https://github.com/alejandro-soto-franco/cubecl-cuda-oxide"
@@ -81,6 +81,7 @@ burn-cubecl = { git = "https://github.com/tracel-ai/burn", rev = "d0358e057050a3
 # reference. Default features (fusion/autotune) are off so it is a plain
 # `CubeBackend<CudaRuntime>`, structurally identical to `CudaOxide`.
 burn-cuda = { git = "https://github.com/tracel-ai/burn", rev = "d0358e057050a391c0b2a84174b61661eb279514", default-features = false, features = ["std"] }
+cubek = { git = "https://github.com/tracel-ai/cubek", rev = "006a0ed2e9fce76ca1a87fe7687227a0db49e9cd", default-features = false, features = ["matmul", "stdlib"] }
 serde_json = "1"
 
 [[example]]

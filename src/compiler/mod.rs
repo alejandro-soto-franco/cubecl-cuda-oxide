@@ -53,6 +53,10 @@ pub struct CudaOxideCompiler {
 }
 
 impl CudaOxideCompiler {
+    pub(crate) fn device_arch(&self) -> Option<u32> {
+        self.device_arch
+    }
+
     /// Select the target reported by the device that will load the generated PTX.
     pub(crate) fn for_device(device_arch: u32) -> Self {
         Self {

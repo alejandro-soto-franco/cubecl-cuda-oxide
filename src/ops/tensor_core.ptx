@@ -1,0 +1,150 @@
+// One warp computes 16 output rows and 8 columns. Four warps share a block.
+// Lane placement follows NVIDIA PTX ISA's m16n8k8 TF32 fragments.
+.version 8.0
+.target sm_90
+.address_size 64
+
+.visible .entry forge_tf32_linear(
+    .param .u64 lhs, .param .u64 rhs, .param .u64 bias,
+    .param .u64 output, .param .u64 info
+)
+.reqntid 128
+{
+    .reg .pred %p<8>;
+    .reg .u32 %r<32>;
+    .reg .b32 %a<4>, %b<2>;
+    .reg .u64 %ptr<11>;
+    .reg .f32 %f<6>, %acc<4>;
+
+    ld.param.u64 %ptr0, [lhs];
+    ld.param.u64 %ptr1, [rhs];
+    ld.param.u64 %ptr2, [bias];
+    ld.param.u64 %ptr3, [output];
+    ld.param.u64 %ptr4, [info];
+    ld.global.v4.u32 {%r0,%r1,%r2,%r3}, [%ptr4];
+    ld.global.v4.u32 {%r4,%r5,%r6,%r7}, [%ptr4+16];
+    ld.global.u32 %r8, [%ptr4+32];
+
+    mov.u32 %r9, %laneid;
+    mov.u32 %r10, %tid.x;
+    mov.u32 %r11, %ctaid.x;
+    mov.u32 %r12, %ctaid.y;
+    shr.u32 %r13, %r9, 2;            // group in warp
+    and.b32 %r14, %r9, 3;            // lane in group
+    shr.u32 %r15, %r10, 5;
+    mad.lo.u32 %r16, %r11, 32, 0;
+    mad.lo.u32 %r16, %r15, 8, %r16;  // tile's output column
+    mad.lo.u32 %r17, %r12, 16, %r13; // first A/accumulator row
+    add.u32 %r18, %r17, 8;           // second A/accumulator row
+    add.u32 %r19, %r16, %r13;        // B fragment column
+    setp.lt.u32 %p0, %r17, %r0;
+    setp.lt.u32 %p1, %r18, %r0;
+    setp.lt.u32 %p2, %r19, %r1;
+
+    mov.f32 %acc0, 0f00000000;
+    mov.f32 %acc1, 0f00000000;
+    mov.f32 %acc2, 0f00000000;
+    mov.f32 %acc3, 0f00000000;
+    mov.u32 %r20, 0;
+    setp.eq.u32 %p7, %r2, 0;
+    @%p7 bra EPILOGUE;
+
+K_LOOP:
+    add.u32 %r21, %r20, %r14;
+    add.u32 %r22, %r21, 4;
+    setp.lt.u32 %p3, %r21, %r2;
+    setp.lt.u32 %p4, %r22, %r2;
+    mov.f32 %f0, 0f00000000;
+    mov.f32 %f1, 0f00000000;
+    mov.f32 %f2, 0f00000000;
+    mov.f32 %f3, 0f00000000;
+    mov.f32 %f4, 0f00000000;
+    mov.f32 %f5, 0f00000000;
+
+    // Predication zero-fills ragged fragments. Every lane reaches the MMA.
+    mul.lo.u32 %r23, %r21, %r4;
+    mad.lo.u32 %r24, %r17, %r3, %r23;
+    mad.lo.u32 %r25, %r18, %r3, %r23;
+    mul.lo.u32 %r26, %r22, %r4;
+    mad.lo.u32 %r27, %r17, %r3, %r26;
+    mad.lo.u32 %r28, %r18, %r3, %r26;
+    mad.wide.u32 %ptr5, %r24, 4, %ptr0;
+    mad.wide.u32 %ptr6, %r25, 4, %ptr0;
+    mad.wide.u32 %ptr7, %r27, 4, %ptr0;
+    mad.wide.u32 %ptr8, %r28, 4, %ptr0;
+    and.pred %p5, %p0, %p3;
+    @%p5 ld.global.f32 %f0, [%ptr5];
+    and.pred %p5, %p1, %p3;
+    @%p5 ld.global.f32 %f1, [%ptr6];
+    and.pred %p5, %p0, %p4;
+    @%p5 ld.global.f32 %f2, [%ptr7];
+    and.pred %p5, %p1, %p4;
+    @%p5 ld.global.f32 %f3, [%ptr8];
+
+    mul.lo.u32 %r23, %r19, %r6;
+    mad.lo.u32 %r24, %r21, %r5, %r23;
+    mad.lo.u32 %r25, %r22, %r5, %r23;
+    mad.wide.u32 %ptr9, %r24, 4, %ptr1;
+    mad.wide.u32 %ptr10, %r25, 4, %ptr1;
+    and.pred %p5, %p2, %p3;
+    @%p5 ld.global.f32 %f4, [%ptr9];
+    and.pred %p5, %p2, %p4;
+    @%p5 ld.global.f32 %f5, [%ptr10];
+
+    cvt.rn.tf32.f32 %a0, %f0;
+    cvt.rn.tf32.f32 %a1, %f1;
+    cvt.rn.tf32.f32 %a2, %f2;
+    cvt.rn.tf32.f32 %a3, %f3;
+    cvt.rn.tf32.f32 %b0, %f4;
+    cvt.rn.tf32.f32 %b1, %f5;
+    mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
+        {%acc0,%acc1,%acc2,%acc3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%acc0,%acc1,%acc2,%acc3};
+    add.u32 %r20, %r20, 8;
+    setp.lt.u32 %p7, %r20, %r2;
+    @%p7 bra K_LOOP;
+
+EPILOGUE:
+    mad.lo.u32 %r21, %r14, 2, %r16;
+    add.u32 %r22, %r21, 1;
+    setp.lt.u32 %p3, %r21, %r1;
+    setp.lt.u32 %p4, %r22, %r1;
+    setp.eq.u32 %p7, %r8, 0;
+    @%p7 bra STORE;
+    mul.lo.u32 %r23, %r21, %r7;
+    mul.lo.u32 %r24, %r22, %r7;
+    mad.wide.u32 %ptr5, %r23, 4, %ptr2;
+    mad.wide.u32 %ptr6, %r24, 4, %ptr2;
+    mov.f32 %f0, 0f00000000;
+    mov.f32 %f1, 0f00000000;
+    @%p3 ld.global.f32 %f0, [%ptr5];
+    @%p4 ld.global.f32 %f1, [%ptr6];
+    add.f32 %acc0, %acc0, %f0;
+    add.f32 %acc1, %acc1, %f1;
+    add.f32 %acc2, %acc2, %f0;
+    add.f32 %acc3, %acc3, %f1;
+    setp.ne.u32 %p7, %r8, 2;
+    @%p7 bra STORE;
+    setp.le.f32 %p5, %acc0, 0f00000000;
+    @%p5 mov.f32 %acc0, 0f00000000;
+    setp.le.f32 %p5, %acc1, 0f00000000;
+    @%p5 mov.f32 %acc1, 0f00000000;
+    setp.le.f32 %p5, %acc2, 0f00000000;
+    @%p5 mov.f32 %acc2, 0f00000000;
+    setp.le.f32 %p5, %acc3, 0f00000000;
+    @%p5 mov.f32 %acc3, 0f00000000;
+
+STORE:
+    mad.lo.u32 %r23, %r17, %r1, %r21;
+    mad.lo.u32 %r24, %r18, %r1, %r21;
+    mad.wide.u32 %ptr5, %r23, 4, %ptr3;
+    mad.wide.u32 %ptr6, %r24, 4, %ptr3;
+    and.pred %p5, %p0, %p3;
+    @%p5 st.global.f32 [%ptr5], %acc0;
+    and.pred %p5, %p0, %p4;
+    @%p5 st.global.f32 [%ptr5+4], %acc1;
+    and.pred %p5, %p1, %p3;
+    @%p5 st.global.f32 [%ptr6], %acc2;
+    and.pred %p5, %p1, %p4;
+    @%p5 st.global.f32 [%ptr6+4], %acc3;
+    ret;
+}

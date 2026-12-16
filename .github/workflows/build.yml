@@ -12,11 +12,13 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.1
     steps:
       - uses: actions/checkout@v4
       - name: Install the compiler test tools
         run: |
-          rustup component add llvm-tools
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component llvm-tools
           python3 -m venv "$RUNNER_TEMP/cuda-tools"
           "$RUNNER_TEMP/cuda-tools/bin/pip" install nvidia-cuda-nvcc-cu12==12.9.86
           ptxas_path=$(find "$RUNNER_TEMP/cuda-tools" -type f -name ptxas -print -quit)
